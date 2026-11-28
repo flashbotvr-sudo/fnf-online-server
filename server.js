@@ -112,8 +112,42 @@ async function loadAllAccounts() {
 const OWNERS = (process.env.OWNERS || "Owner").split(",").map((n) => n.trim().toLowerCase()).filter(Boolean);
 const memoryBans = new Set();
 
-function isOwnerName(name) {
+// accounts the main owner (OWNERS) gave admin access to in the admin panel. saved in the database (set "admins")
+const adminSet = new Set();
+function isRootOwner(name) {
   return OWNERS.includes(String(name || "").toLowerCase());
+}
+function isOwnerName(name) {
+  return isRootOwner(name) || adminSet.has(String(name || "").toLowerCase());
+}
+async function loadAdmins() {
+  if (!DB_URL || !DB_TOKEN) return;
+  try {
+    for (const k of (await db(["SMEMBERS", "admins"])) || []) adminSet.add(String(k).toLowerCase());
+    console.log(`loaded ${adminSet.size} extra admins`);
+  } catch (e) {
+    console.log("couldnt load admins:", e.message);
+  }
+}
+
+// The admin build of the mod has a file (adminkey.txt) the public build doesnt. Set ADMIN_BUILD_KEY on Render to
+// the text inside it: then admin tools need BOTH an admin account AND that file. Not set = only the account counts.
+const ADMIN_BUILD_KEY = (process.env.ADMIN_BUILD_KEY || "").trim();
+if (!ADMIN_BUILD_KEY) console.log("WARNING: ADMIN_BUILD_KEY isnt set, admin accounts work on any build of the mod");
+function keyMatches(b64) {
+  if (!ADMIN_BUILD_KEY) return true;
+  try {
+    const got = Buffer.from(String(b64 || ""), "base64").toString("utf8").trim();
+    const a = Buffer.from(got);
+    const b = Buffer.from(ADMIN_BUILD_KEY);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+// can this connection use admin tools right now? (admin account + the admin build)
+function canAdmin(c) {
+  return !!c && isOwnerName(c.name) && c.keyOk === true;
 }
 
 async function isBanned(name) {
@@ -1785,7 +1819,7 @@ async function handle(c, msg) {
     }
     // ---------- owner tools (server checks the account, the mod alone cant do anything)
     case "admin_list": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const players = [...sessions.values()]
         .filter((s) => !s.kickMsg)
         .map((s) => ({ name: s.name, status: statusOf(s) === "online" ? "menu" : statusOf(s) }));
@@ -1797,7 +1831,7 @@ async function handle(c, msg) {
     case "admin_kick":
     case "admin_ban":
     case "admin_unban": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const name = String(msg.name || "");
       if (!name || isOwnerName(name)) return send(c, { t: "admin_done", msg: "cant do that to an owner" });
       if (msg.t === "admin_unban") {
@@ -1855,7 +1889,7 @@ async function handle(c, msg) {
     }
     // ---------- owner: server pages
     case "admin_matches": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const list = [];
       for (const r of rooms.values()) {
         if (r.party) {
@@ -1896,7 +1930,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_stats": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const td = todayStats();
       let online = 0;
       for (const s of sessions.values()) if (!s.kickMsg) online++;
@@ -1908,12 +1942,12 @@ async function handle(c, msg) {
       break;
     }
     case "admin_reports": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       send(c, { t: "admin_reports", list: await getReports() });
       break;
     }
     case "admin_clear_report": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       let list = await getReports();
       if (msg.all === true) list = [];
       else list = list.filter((r) => !(r.at === msg.at && r.from === msg.from));
@@ -1922,7 +1956,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_settings": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       if (msg.maintenance === true || msg.maintenance === false) {
         serverConfig.maintenance = msg.maintenance;
         console.log(`maintenance ${msg.maintenance ? "ON" : "OFF"}`);
@@ -1958,7 +1992,7 @@ async function handle(c, msg) {
     }
     // ---------- owner: account tools
     case "admin_mute": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const key = String(msg.name || "").toLowerCase();
       const mins = Math.max(0, Number(msg.mins) || 0);
       if (msg.off === true) await setKV("mutes", key, null);
@@ -1967,7 +2001,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_timeout": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const key = String(msg.name || "").toLowerCase();
       if (msg.off === true) {
         await setKV("timeouts", key, null);
@@ -1994,7 +2028,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_badge": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const key = String(msg.name || "").toLowerCase();
       const badge = String(msg.badge || "").toUpperCase().replace(/[^A-Z0-9 !?+-]/g, "").slice(0, 10).trim();
       await setKV("badges", key, badge ? badge : null);
@@ -2004,7 +2038,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_setrating": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const key = String(msg.name || "").toLowerCase();
       const r = Math.max(0, Math.min(5000, Math.round(Number(msg.rating) || 0)));
       const st = await getStats(key);
@@ -2014,7 +2048,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_rename": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const oldKey = String(msg.name || "").toLowerCase();
       const newName = String(msg.newName || "");
       const err = await renameAccount(oldKey, newName);
@@ -2025,7 +2059,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_delete": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const key = String(msg.name || "").toLowerCase();
       if (isOwnerName(key)) return send(c, { t: "admin_done", msg: "cant delete an owner" });
       if (!allAccounts.has(key) && !(await getAccount(key))) return send(c, { t: "admin_done", msg: "no account called " + msg.name });
@@ -2039,9 +2073,32 @@ async function handle(c, msg) {
       send(c, { t: "admin_done", msg: "deleted " + name });
       break;
     }
+    // ---------- give / take admin access (only the main owners in OWNERS, on the admin build)
+    case "admin_grant":
+    case "admin_revoke": {
+      if (!canAdmin(c) || !isRootOwner(c.name)) return send(c, { t: "admin_done", msg: "only the main owner can do that" });
+      const key = String(msg.name || "").toLowerCase();
+      const acct = key ? await getAccount(key) : null;
+      if (!acct) return send(c, { t: "admin_done", msg: "no account called " + msg.name });
+      if (isRootOwner(key)) return send(c, { t: "admin_done", msg: acct.name + " is a main owner already" });
+      const useDb = DB_URL && DB_TOKEN;
+      if (msg.t === "admin_grant") {
+        adminSet.add(key);
+        if (useDb) await db(["SADD", "admins", key]);
+      } else {
+        adminSet.delete(key);
+        if (useDb) await db(["SREM", "admins", key]);
+      }
+      console.log(`owner ${c.name} ${msg.t === "admin_grant" ? "gave admin to" : "took admin from"} ${acct.name}`);
+      const text = msg.t === "admin_grant" ? acct.name + " is an admin now (needs the admin build + login again)" : acct.name + " is not an admin anymore";
+      send(c, { t: "admin_done", msg: text });
+      const s2 = findSessionByName(key);
+      if (s2) send(s2, { t: "announce", msg: msg.t === "admin_grant" ? "u got admin access, log in again to use it" : "ur admin access was removed", id: newId() });
+      break;
+    }
     // ---------- more owner tools
     case "admin_info": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const key = String(msg.name || "").toLowerCase();
       const acct = await getAccount(key);
       if (!acct) return send(c, { t: "admin_done", msg: "no account called " + msg.name });
@@ -2089,7 +2146,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_resetpass": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const key = String(msg.name || "").toLowerCase();
       if (isOwnerName(key)) return send(c, { t: "admin_done", msg: "cant do that to an owner" });
       const acct = await getAccount(key);
@@ -2108,7 +2165,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_dm": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const target = findSessionByName(String(msg.name || ""));
       const text = String(msg.msg || "").replace(/[\r\n]+/g, " ").slice(0, 120).trim();
       if (!target) return send(c, { t: "admin_done", msg: msg.name + " isnt online" });
@@ -2118,7 +2175,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_resetrank": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const key = String(msg.name || "").toLowerCase();
       if (!allAccounts.has(key) && !(await getAccount(key))) return send(c, { t: "admin_done", msg: "no account called " + msg.name });
       const fresh = newStats();
@@ -2132,7 +2189,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_endmatch": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const target = findSessionByName(String(msg.name || ""));
       const room = target ? rooms.get(target.room) : null;
       if (!room) return send(c, { t: "admin_done", msg: (msg.name || "they") + " isnt in a match" });
@@ -2271,7 +2328,7 @@ async function handle(c, msg) {
       break;
     }
     case "admin_gchat_clear": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       for (const lang of CHAT_LANGS) {
         globalChats[lang].length = 0;
         globalLoaded[lang] = true;
@@ -2413,7 +2470,7 @@ async function handle(c, msg) {
       break;
     // ---------- owner announcement
     case "admin_announce": {
-      if (!isOwnerName(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const text = String(msg.msg || "").replace(/[\r\n]+/g, " ").slice(0, 120).trim();
       if (!text) return;
       lastAnnounce = { msg: text, id: newId(), at: Date.now() };
@@ -2481,7 +2538,7 @@ async function onPoll(body) {
         leaveRoom(old);
         old.kickMsg = "ur account logged in on another device";
       }
-    c = { sid: newId(), name: realName, room: null, inbox: [], lastSeen: Date.now(), joined: Date.now(), device: String(hello.device || "").slice(0, 12), tokenHash: sha(hello.token) };
+    c = { sid: newId(), name: realName, room: null, inbox: [], lastSeen: Date.now(), joined: Date.now(), device: String(hello.device || "").slice(0, 12), tokenHash: sha(hello.token), keyOk: keyMatches(hello.akey) };
     sessions.set(c.sid, c);
     {
       let n = 0;
@@ -2489,7 +2546,7 @@ async function onPoll(body) {
       const td = todayStats();
       if (n > td.peak) td.peak = n;
     }
-    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: isOwnerName(c.name), maintenance: !!serverConfig.maintenance });
+    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), maintenance: !!serverConfig.maintenance });
     if (lastAnnounce && Date.now() - lastAnnounce.at < 10 * 60000) send(c, { t: "announce", msg: lastAnnounce.msg, id: lastAnnounce.id });
   }
 
@@ -2723,6 +2780,7 @@ setInterval(() => {
 }, 5000);
 
 loadAllAccounts();
+loadAdmins();
 loadConfig();
 
 server.listen(PORT, () => {
