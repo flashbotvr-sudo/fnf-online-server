@@ -1231,6 +1231,83 @@ function safeJobId(id) {
   return /^[A-Za-z0-9_.-]{3,120}$/.test(String(id || ""));
 }
 
+// newer mods send file by file (zipping a whole mod inside the game crashed it): start, batch / part, finish
+function safeModPath(rel) {
+  rel = String(rel || "");
+  if (!rel || rel.length > 300 || rel.includes("\\") || rel.includes(":") || rel.startsWith("/")) return null;
+  const parts = rel.split("/");
+  if (parts.some((x) => !x || x === "." || x === "..")) return null;
+  return parts.join("/");
+}
+
+function onModUp(body) {
+  const id = "up-" + String(body.id || "");
+  if (!safeJobId(id)) return { ok: false, error: "bad id" };
+  const dir = path.join(MOD_DIR, id);
+  const filesDir = path.join(dir, "files");
+  let job = modJobs.get(id);
+  if (body.op === "start") {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(filesDir, { recursive: true });
+    job = { state: "uploading", pct: 0, msg: "", file: path.join(dir, "mod.zip"), size: 0, got: 0, touched: Date.now() };
+    modJobs.set(id, job);
+    return { ok: true };
+  }
+  if (!job || job.state !== "uploading") return { ok: false, error: "upload not started" };
+  job.touched = Date.now();
+  const write = (rel, b64, append) => {
+    const safe = safeModPath(rel);
+    if (!safe) throw new Error("bad file name");
+    const dest = path.join(filesDir, safe);
+    if (!dest.startsWith(filesDir + path.sep)) throw new Error("bad file name");
+    const data = Buffer.from(String(b64 || ""), "base64");
+    job.got += data.length;
+    if (job.got > MAX_UPLOAD_BYTES) throw new Error("mod is too big to send (over 700 MB)");
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    if (append) fs.appendFileSync(dest, data);
+    else fs.writeFileSync(dest, data);
+  };
+  try {
+    if (body.op === "batch") {
+      const files = Array.isArray(body.files) ? body.files.slice(0, 500) : [];
+      for (const f of files) write(f && f.path, f && f.data, false);
+      return { ok: true };
+    }
+    if (body.op === "part") {
+      const i = Number(body.i);
+      if (!Number.isInteger(i) || i < 0) return { ok: false, error: "bad chunk" };
+      write(body.path, body.data, i > 0);
+      return { ok: true };
+    }
+  } catch (e) {
+    job.state = "error";
+    job.msg = e.message;
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { ok: false, error: e.message };
+  }
+  if (body.op === "finish") {
+    job.state = "packing";
+    const top = fs.readdirSync(filesDir);
+    run7z(["a", "-tzip", "-mx=1", "-bso0", "-bsp0", job.file, ...top], filesDir)
+      .then(() => {
+        fs.rmSync(filesDir, { recursive: true, force: true });
+        job.size = fs.statSync(job.file).size;
+        job.state = "ready";
+        job.pct = 100;
+        job.touched = Date.now();
+        console.log(`mod uploaded: ${id} (${Math.round(job.size / 1048576)} MB)`);
+        cleanupOldMods();
+      })
+      .catch((e) => {
+        job.state = "error";
+        job.msg = e.message;
+        fs.rmSync(dir, { recursive: true, force: true });
+      });
+    return { ok: true };
+  }
+  return { ok: false, error: "bad request" };
+}
+
 function onModChunk(body) {
   const id = "up-" + String(body.id || "");
   if (!safeJobId(id)) return { ok: false, error: "bad id" };
@@ -1456,6 +1533,8 @@ async function decidePartyRound(room) {
   room.timer = null;
   if (!rooms.has(room.id)) return;
   room.inSong = false;
+  room.songStart = 0;
+  room.readyBy = new Set();
   let best = -1;
   let winner = null;
   let tie = false;
@@ -1598,6 +1677,8 @@ async function decideRound(room) {
   room.timer = null;
   if (!rooms.has(room.id)) return;
   room.inSong = false;
+  room.songStart = 0;
+  room.readyBy = new Set();
   const ra = room.reports[room.a];
   const rb = room.reports[room.b];
   room.reports = {};
@@ -2352,6 +2433,10 @@ async function handle(c, msg) {
       }
       if (room && msg.data && typeof msg.data === "object") {
         if (msg.data.type === "pick") {
+          // kept so spectators who join later can open the same song
+          room.specPick = { song: msg.data.song, diff: msg.data.diff, variation: msg.data.variation, name: msg.data.name, mod: msg.data.mod };
+          room.readyBy = new Set();
+          room.songStart = 0;
           room.songName = String(msg.data.name || msg.data.song || "?").slice(0, 60);
           room.scores = {};
           const td = todayStats();
@@ -2372,6 +2457,9 @@ async function handle(c, msg) {
         if (ty === "ready") {
           if (room.over) resetSeries(room);
           room.inSong = true;
+          if (!room.readyBy) room.readyBy = new Set();
+          room.readyBy.add(c.sid);
+          if (!room.party && room.readyBy.has(room.a) && room.readyBy.has(room.b) && !room.songStart) room.songStart = Date.now();
         }
         // spectators see the scores live
         if (room.spectators.size > 0 && (ty === "score" || ty === "done" || ty === "pick" || ty === "ready")) {
@@ -2602,7 +2690,17 @@ async function handle(c, msg) {
       c.spectating = room.id;
       const A = sessions.get(room.a);
       const B = sessions.get(room.b);
-      send(c, { t: "spec_start", a: A ? A.name : "?", b: B ? B.name : "?", wins: [room.wins[room.a], room.wins[room.b]], round: room.round });
+      const playing = !!(room.inSong && room.songStart && room.specPick);
+      send(c, {
+        t: "spec_start",
+        a: A ? A.name : "?",
+        b: B ? B.name : "?",
+        wins: [room.wins[room.a], room.wins[room.b]],
+        round: room.round,
+        pick: room.specPick || null,
+        playing,
+        elapsed: playing ? Date.now() - room.songStart : 0,
+      });
       break;
     }
     case "spectate_stop":
@@ -2775,6 +2873,31 @@ const server = http.createServer((req, res) => {
   }
 
   // ---------- mod upload from a player
+  if (req.method === "POST" && req.url.startsWith("/modup")) {
+    const chunks = [];
+    let len = 0;
+    req.on("data", (chunk) => {
+      len += chunk.length;
+      if (len > 8 * 1024 * 1024) return req.destroy();
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      let body = {};
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      } catch {}
+      let result;
+      try {
+        result = onModUp(body);
+      } catch (e) {
+        result = { ok: false, error: "server error: " + e.message };
+      }
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(result));
+    });
+    return;
+  }
+
   if (req.method === "POST" && req.url.startsWith("/modchunk")) {
     const chunks = [];
     let len = 0;
