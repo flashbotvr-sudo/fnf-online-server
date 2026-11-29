@@ -2090,10 +2090,16 @@ async function handle(c, msg) {
         if (useDb) await db(["SREM", "admins", key]);
       }
       console.log(`owner ${c.name} ${msg.t === "admin_grant" ? "gave admin to" : "took admin from"} ${acct.name}`);
-      const text = msg.t === "admin_grant" ? acct.name + " is an admin now (needs the admin build + login again)" : acct.name + " is not an admin anymore";
+      const text = msg.t === "admin_grant" ? acct.name + " is an admin now (they need the admin build)" : acct.name + " is not an admin anymore";
       send(c, { t: "admin_done", msg: text });
       const s2 = findSessionByName(key);
-      if (s2) send(s2, { t: "announce", msg: msg.t === "admin_grant" ? "u got admin access, log in again to use it" : "ur admin access was removed", id: newId() });
+      if (s2) {
+        // their button shows up / goes away right now (they need the admin build for it to work)
+        send(s2, { t: "admin_status", owner: canAdmin(s2), root: false });
+        let note = "ur admin access was removed";
+        if (msg.t === "admin_grant") note = s2.keyOk ? "u got admin access! (ADMIN PANEL on the home screen)" : "u got admin access, but u need the admin build of the mod to use it";
+        send(s2, { t: "announce", msg: note, id: newId() });
+      }
       break;
     }
     // ---------- more owner tools
@@ -2546,7 +2552,7 @@ async function onPoll(body) {
       const td = todayStats();
       if (n > td.peak) td.peak = n;
     }
-    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), maintenance: !!serverConfig.maintenance });
+    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance });
     if (lastAnnounce && Date.now() - lastAnnounce.at < 10 * 60000) send(c, { t: "announce", msg: lastAnnounce.msg, id: lastAnnounce.id });
   }
 
