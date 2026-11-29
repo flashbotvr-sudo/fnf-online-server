@@ -59,6 +59,63 @@ async function createAccount(key, acct) {
   return (await db(["SET", "acct:" + key, JSON.stringify(acct), "NX"])) === "OK";
 }
 
+// funk tokens (the shop money). stored on its own key so nothing else has to change
+const memoryTokens = new Map();
+async function getTokens(key) {
+  if (!DB_URL || !DB_TOKEN) return memoryTokens.get(key) || 0;
+  const v = await db(["GET", "tokens:" + key]).catch(() => null);
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? n : 0; // can be negative (owner took more than they had)
+}
+async function addTokens(key, amount) {
+  const n = (await getTokens(key)) + Math.round(amount);
+  if (!DB_URL || !DB_TOKEN) memoryTokens.set(key, n);
+  else await db(["SET", "tokens:" + key, String(n)]).catch(() => {});
+  const s = findSessionByName(key);
+  if (s) send(s, { t: "tokens", n });
+  return n;
+}
+
+// shop characters: id -> price in funk tokens (bf is free, everyone has it)
+const SHOP_CHARS = { bf: 0, pico: 100, dad: 150, spooky: 150, tankman: 200, mom: 250, monster: 300, senpai: 300, darnell: 350, gf: 500 };
+const memoryChars = new Map();
+async function getChars(key) {
+  let d = null;
+  if (!DB_URL || !DB_TOKEN) d = memoryChars.get(key) || null;
+  else {
+    const v = await db(["GET", "chars:" + key]).catch(() => null);
+    try { d = v ? JSON.parse(v) : null; } catch { d = null; }
+  }
+  const owned = ["bf"];
+  if (d && Array.isArray(d.owned)) for (const id of d.owned) if (SHOP_CHARS[id] !== undefined && !owned.includes(id)) owned.push(id);
+  const eq = d && owned.includes(d.eq) ? d.eq : "bf";
+  return { owned, eq };
+}
+async function saveChars(key, d) {
+  if (!DB_URL || !DB_TOKEN) memoryChars.set(key, d);
+  else await db(["SET", "chars:" + key, JSON.stringify(d)]).catch(() => {});
+}
+
+// loading screens (same idea as characters, "default" is free)
+const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250 };
+const memoryLoads = new Map();
+async function getLoads(key) {
+  let d = null;
+  if (!DB_URL || !DB_TOKEN) d = memoryLoads.get(key) || null;
+  else {
+    const v = await db(["GET", "loads:" + key]).catch(() => null);
+    try { d = v ? JSON.parse(v) : null; } catch { d = null; }
+  }
+  const owned = ["default"];
+  if (d && Array.isArray(d.owned)) for (const id of d.owned) if (SHOP_LOADS[id] !== undefined && !owned.includes(id)) owned.push(id);
+  const eq = d && owned.includes(d.eq) ? d.eq : "default";
+  return { owned, eq };
+}
+async function saveLoads(key, d) {
+  if (!DB_URL || !DB_TOKEN) memoryLoads.set(key, d);
+  else await db(["SET", "loads:" + key, JSON.stringify(d)]).catch(() => {});
+}
+
 // removes an account + its rank, friends, requests, badge (used by delete + rename)
 async function deleteAccount(key) {
   for (const f of await getFriends(key)) await setFriend(f, key, false);
@@ -71,7 +128,10 @@ async function deleteAccount(key) {
     memoryFriends.delete(key);
     return;
   }
-  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:"]) await db(["DEL", k + key]).catch(() => {});
+  memoryTokens.delete(key);
+  memoryChars.delete(key);
+  memoryLoads.delete(key);
+  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:", "tokens:", "chars:", "loads:"]) await db(["DEL", k + key]).catch(() => {});
   await db(["ZREM", "lb", key]).catch(() => {});
   await db(["HDEL", "badges", key]).catch(() => {});
 }
@@ -680,6 +740,13 @@ async function renameAccount(oldKey, newName) {
     await setFriend(newKey, f, true);
     await setFriend(f, oldKey, false);
     await setFriend(f, newKey, true);
+  }
+  await saveChars(newKey, await getChars(oldKey));
+  await saveLoads(newKey, await getLoads(oldKey));
+  const tok = await getTokens(oldKey);
+  if (tok !== 0) {
+    if (DB_URL && DB_TOKEN) await db(["SET", "tokens:" + newKey, String(tok)]).catch(() => {});
+    else memoryTokens.set(newKey, tok);
   }
   const badge = badgeOf(oldKey);
   if (badge) {
@@ -1419,6 +1486,7 @@ async function decidePartyRound(room) {
       } else if (room.wins[sid] === bw) btie = true;
     }
     if (btie) seriesWinner = null;
+    if (seriesWinner && partyActive(room).length >= 2) rewardWin(seriesWinner);
   }
   const standings = room.slots.map((sid, i) => ({
     name: room.names[i],
@@ -1476,12 +1544,23 @@ function leaveRoom(c) {
     if (room && room.ranked && midMatch) {
       applyRanked(opp.name, c.name)
         .then((r) => {
+          rewardWin(opp.sid);
           send(opp, { t: "rank_update", won: true, ...r.win, forfeit: true });
           if (sessions.has(c.sid)) send(c, { t: "rank_update", won: false, ...r.lose, forfeit: true });
         })
         .catch((e) => console.log("ranked forfeit failed:", e.message));
     }
   }
+}
+
+// winning a game (the whole match, not just a round) = funk tokens
+const WIN_TOKENS = 25;
+function rewardWin(sid) {
+  const p = sessions.get(sid);
+  if (!p) return;
+  addTokens(p.name.toLowerCase(), WIN_TOKENS)
+    .then(() => send(p, { t: "announce", msg: "+" + WIN_TOKENS + " funk tokens for winning!", id: newId() }))
+    .catch((e) => console.log("win tokens failed:", e.message));
 }
 
 // ---------- best of 3: both players report their score after each song
@@ -1537,6 +1616,7 @@ async function decideRound(room) {
   }
   const A = sessions.get(room.a);
   const B = sessions.get(room.b);
+  if (over && seriesWinner && A && B) rewardWin(seriesWinner);
   let ranked = null;
   if (over && seriesWinner && room.ranked && A && B) {
     try {
@@ -2037,6 +2117,60 @@ async function handle(c, msg) {
       send(c, { t: "admin_done", msg: badge ? "gave " + displayName(key) + " the " + badge + " badge" : "removed the badge of " + displayName(key) });
       break;
     }
+    case "shop_buy": {
+      const key = c.name.toLowerCase();
+      const id = String(msg.id || "");
+      const isLoad = msg.kind === "load";
+      const price = (isLoad ? SHOP_LOADS : SHOP_CHARS)[id];
+      const reply = isLoad ? "loads" : "chars";
+      if (price === undefined || !Object.prototype.hasOwnProperty.call(isLoad ? SHOP_LOADS : SHOP_CHARS, id)) return send(c, { t: "shop_msg", msg: "that doesnt exist" });
+      if (c.buying) return;
+      c.buying = true;
+      try {
+        const ch = isLoad ? await getLoads(key) : await getChars(key);
+        if (ch.owned.includes(id)) {
+          send(c, { t: reply, owned: ch.owned, eq: ch.eq });
+          return send(c, { t: "shop_msg", msg: "u already have that one" });
+        }
+        const have = await getTokens(key);
+        if (have < price) return send(c, { t: "shop_msg", msg: "u need " + (price - have) + " more funk tokens" });
+        await addTokens(key, -price);
+        ch.owned.push(id);
+        if (isLoad) await saveLoads(key, ch);
+        else await saveChars(key, ch);
+        console.log(`${key} bought ${id} for ${price} tokens`);
+        send(c, { t: reply, owned: ch.owned, eq: ch.eq });
+        send(c, { t: "shop_msg", ok: true, msg: "bought it! tap EQUIP to use it" });
+      } finally {
+        c.buying = false;
+      }
+      break;
+    }
+    case "shop_equip": {
+      const key = c.name.toLowerCase();
+      const id = String(msg.id || "");
+      const isLoad = msg.kind === "load";
+      const reply = isLoad ? "loads" : "chars";
+      const ch = isLoad ? await getLoads(key) : await getChars(key);
+      if (!ch.owned.includes(id)) return send(c, { t: reply, owned: ch.owned, eq: ch.eq });
+      ch.eq = id;
+      if (isLoad) await saveLoads(key, ch);
+      else await saveChars(key, ch);
+      send(c, { t: reply, owned: ch.owned, eq: ch.eq });
+      break;
+    }
+    case "admin_tokens": {
+      // only the main owner can give / take funk tokens
+      if (!canAdmin(c) || !isRootOwner(c.name)) return send(c, { t: "error", msg: "not allowed" });
+      const key = String(msg.name || "").toLowerCase();
+      if (!(await getAccount(key))) return send(c, { t: "admin_done", msg: "no account called " + msg.name });
+      const amount = Math.max(-1e9, Math.min(1e9, Math.round(Number(msg.amount) || 0)));
+      if (!amount) return send(c, { t: "admin_done", msg: "type a number like 100 or -100" });
+      const n = await addTokens(key, amount);
+      console.log(`owner ${amount > 0 ? "gave" : "took"} ${Math.abs(amount)} tokens ${amount > 0 ? "to" : "from"} ${key} (now ${n})`);
+      send(c, { t: "admin_done", msg: (amount > 0 ? "gave " + amount + " funk tokens to " : "took " + -amount + " funk tokens from ") + displayName(key) + ", they have " + n + " now" });
+      break;
+    }
     case "admin_setrating": {
       if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       const key = String(msg.name || "").toLowerCase();
@@ -2134,6 +2268,7 @@ async function handle(c, msg) {
           lastSeen: s ? null : await getSeen(key),
           created: acct.created || null,
           devices: (acct.tokens || [acct.tokenHash]).filter((x) => x).length,
+          funkTokens: await getTokens(key),
           banned: await isBanned(key),
           muted: await (async () => {
             const m = await getKV("mutes", key);
@@ -2552,7 +2687,7 @@ async function onPoll(body) {
       const td = todayStats();
       if (n > td.peak) td.peak = n;
     }
-    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance });
+    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()) });
     if (lastAnnounce && Date.now() - lastAnnounce.at < 10 * 60000) send(c, { t: "announce", msg: lastAnnounce.msg, id: lastAnnounce.id });
   }
 
