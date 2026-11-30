@@ -22,6 +22,9 @@ const SONGS = ["bopeebo", "fresh", "dadbattle"]; // songs matches can pick, chan
 const sessions = new Map(); // sid -> client
 let queue = []; // sids waiting for a match
 const rooms = new Map(); // roomId -> { a, b, song }
+const customPacks = new Map(); // id -> { json, at }  drawn characters + stickers from the customizer
+const CUSTOM_MAX = 3000;
+const CUSTOM_TTL_MS = 6 * 60 * 60 * 1000;
 let shuttingDown = false;
 
 // ------------------------------------------------------------ accounts
@@ -97,7 +100,7 @@ async function saveChars(key, d) {
 }
 
 // loading screens (same idea as characters, "default" is free)
-const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250, nunya: 200, bfcracks: 150 };
+const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250, nunya: 200, bfcracks: 150, veritytung: 150 };
 const memoryLoads = new Map();
 async function getLoads(key) {
   let d = null;
@@ -114,6 +117,57 @@ async function getLoads(key) {
 async function saveLoads(key, d) {
   if (!DB_URL || !DB_TOKEN) memoryLoads.set(key, d);
   else await db(["SET", "loads:" + key, JSON.stringify(d)]).catch(() => {});
+}
+
+// arrow skins (same idea as loading screens, "default" = the normal arrows, free)
+const SHOP_NOTES = { default: 0, mono: 100, pixel: 150, pixelgray: 150 };
+const memoryNotes = new Map();
+async function getNotes(key) {
+  let d = null;
+  if (!DB_URL || !DB_TOKEN) d = memoryNotes.get(key) || null;
+  else {
+    const v = await db(["GET", "notes:" + key]).catch(() => null);
+    try { d = v ? JSON.parse(v) : null; } catch { d = null; }
+  }
+  const owned = ["default"];
+  if (d && Array.isArray(d.owned)) for (const id of d.owned) if (SHOP_NOTES[id] !== undefined && !owned.includes(id)) owned.push(id);
+  const eq = d && owned.includes(d.eq) ? d.eq : "default";
+  return { owned, eq };
+}
+async function saveNotes(key, d) {
+  if (!DB_URL || !DB_TOKEN) memoryNotes.set(key, d);
+  else await db(["SET", "notes:" + key, JSON.stringify(d)]).catch(() => {});
+}
+
+// profile picture frames. shop ones are bought, rank ones u get by having that rank (rating >= the number)
+// the equipped one is saved in the stats (st.frame) and sent along with the picture as "pfp#frame"
+const SHOP_FRAMES = { none: 0, red: 100, blue: 100, green: 100, yellow: 100, cyan: 100, magenta: 100, purple: 100, cute: 200, stars: 200, evil: 250, slime: 250, fire: 300 };
+const RANK_FRAMES = { silver: 1300, gold: 1600, platinum: 2000, diamond: 2500 }; // same numbers as rankName
+const memoryFrames = new Map();
+async function getFrames(key) {
+  let d = null;
+  if (!DB_URL || !DB_TOKEN) d = memoryFrames.get(key) || null;
+  else {
+    const v = await db(["GET", "frames:" + key]).catch(() => null);
+    try { d = v ? JSON.parse(v) : null; } catch { d = null; }
+  }
+  const owned = ["none"];
+  if (d && Array.isArray(d.owned)) for (const id of d.owned) if (SHOP_FRAMES[id] !== undefined && !owned.includes(id)) owned.push(id);
+  const st = await getStats(key);
+  const eq = frameOk(st, st.frame, owned) ? st.frame : "none";
+  return { owned, eq };
+}
+async function saveFrames(key, d) {
+  const data = { owned: d.owned };
+  if (!DB_URL || !DB_TOKEN) memoryFrames.set(key, data);
+  else await db(["SET", "frames:" + key, JSON.stringify(data)]).catch(() => {});
+}
+/** can this player show this frame (rank frames need the rating, shop ones need to be owned if we know the list) */
+function frameOk(st, id, owned) {
+  if (!id || id === "none") return false;
+  if (RANK_FRAMES[id] !== undefined) return (st.rating || 0) >= RANK_FRAMES[id];
+  if (SHOP_FRAMES[id] === undefined) return false;
+  return owned ? owned.includes(id) : true;
 }
 
 // emotes: bought in the shop, nobody owns any for free (no equip, u just own them)
@@ -151,7 +205,7 @@ async function deleteAccount(key) {
   memoryChars.delete(key);
   memoryLoads.delete(key);
   memoryEmotes.delete(key);
-  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:", "tokens:", "chars:", "loads:", "emotes:"]) await db(["DEL", k + key]).catch(() => {});
+  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:", "tokens:", "chars:", "loads:", "emotes:", "notes:", "frames:"]) await db(["DEL", k + key]).catch(() => {});
   await db(["ZREM", "lb", key]).catch(() => {});
   await db(["HDEL", "badges", key]).catch(() => {});
 }
@@ -469,11 +523,12 @@ async function saveStats(name, st) {
 }
 
 function rankName(r) {
-  if (r < 900) return "BRONZE";
-  if (r < 1050) return "SILVER";
-  if (r < 1200) return "GOLD";
-  if (r < 1350) return "PLATINUM";
-  if (r < 1500) return "DIAMOND";
+  // (raised: u start at 1000 = BRONZE now)
+  if (r < 1300) return "BRONZE";
+  if (r < 1600) return "SILVER";
+  if (r < 2000) return "GOLD";
+  if (r < 2500) return "PLATINUM";
+  if (r < 3000) return "DIAMOND";
   return "CHAMPION";
 }
 
@@ -515,7 +570,9 @@ const PFPS = ["default1", "default2", "default3", "boyfriend", "girlfriend", "da
 const OLD_PFPS = { bf: "boyfriend", gf: "girlfriend", dad: "dad", mom: "mom", pico: "pico", darnell: "darnell", nene: "nene", tankman: "tankman" };
 function pfpOf(st) {
   const p = OLD_PFPS[st.pfp] || st.pfp;
-  return PFPS.includes(p) || isCustomPfp(p) ? p : "default1";
+  const base = PFPS.includes(p) || isCustomPfp(p) ? p : "default1";
+  // the frame goes along with the picture so everyone who sees it gets it too
+  return frameOk(st, st.frame) ? base + "#" + st.frame : base;
 }
 
 // ------------------------------------------------------------ custom profile pictures
@@ -1849,8 +1906,8 @@ function makeMatch(a, b, isPrivate, opts) {
       const pb = publicStats(b.name, sb);
       // a plays as bf (picks the song), b as dad
       const extra = { bestOf, common: opts.common || [], modsOnly: !!opts.modsOnly, rules: opts.rules || {} };
-      send(a, { t: "match", room: roomId, song, side: "bf", opponent: b.name, private: !!isPrivate, ranked: room.ranked, me: pa, opp: pb, ...extra });
-      send(b, { t: "match", room: roomId, song, side: "dad", opponent: a.name, private: !!isPrivate, ranked: room.ranked, me: pb, opp: pa, ...extra });
+      send(a, { t: "match", room: roomId, song, side: "bf", opponent: b.name, private: !!isPrivate, ranked: room.ranked, me: pa, opp: pb, winBy: room.winBy, ...extra });
+      send(b, { t: "match", room: roomId, song, side: "dad", opponent: a.name, private: !!isPrivate, ranked: room.ranked, me: pb, opp: pa, winBy: room.winBy, ...extra });
     });
 }
 
@@ -2355,11 +2412,12 @@ async function handle(c, msg) {
     case "shop_buy": {
       const key = c.name.toLowerCase();
       const id = String(msg.id || "");
-      const kind = msg.kind === "load" ? "load" : msg.kind === "emote" ? "emote" : "char";
-      const table = kind === "load" ? SHOP_LOADS : kind === "emote" ? SHOP_EMOTES : SHOP_CHARS;
-      const getK = kind === "load" ? getLoads : kind === "emote" ? getEmotes : getChars;
-      const saveK = kind === "load" ? saveLoads : kind === "emote" ? saveEmotes : saveChars;
-      const reply = kind === "load" ? "loads" : kind === "emote" ? "emotes" : "chars";
+      if (msg.kind === "frame" && RANK_FRAMES[String(msg.id || "")] !== undefined) return send(c, { t: "shop_msg", msg: "u cant buy that one, reach the rank to get it" });
+      const kind = msg.kind === "load" ? "load" : msg.kind === "emote" ? "emote" : msg.kind === "note" ? "note" : msg.kind === "frame" ? "frame" : "char";
+      const table = kind === "load" ? SHOP_LOADS : kind === "emote" ? SHOP_EMOTES : kind === "note" ? SHOP_NOTES : kind === "frame" ? SHOP_FRAMES : SHOP_CHARS;
+      const getK = kind === "load" ? getLoads : kind === "emote" ? getEmotes : kind === "note" ? getNotes : kind === "frame" ? getFrames : getChars;
+      const saveK = kind === "load" ? saveLoads : kind === "emote" ? saveEmotes : kind === "note" ? saveNotes : kind === "frame" ? saveFrames : saveChars;
+      const reply = kind === "load" ? "loads" : kind === "emote" ? "emotes" : kind === "note" ? "notes" : kind === "frame" ? "frames" : "chars";
       if (!Object.prototype.hasOwnProperty.call(table, id)) return send(c, { t: "shop_msg", msg: "that doesnt exist" });
       const price = table[id];
       if (c.buying) return;
@@ -2386,12 +2444,22 @@ async function handle(c, msg) {
     case "shop_equip": {
       const key = c.name.toLowerCase();
       const id = String(msg.id || "");
-      const isLoad = msg.kind === "load";
-      const reply = isLoad ? "loads" : "chars";
-      const ch = isLoad ? await getLoads(key) : await getChars(key);
+      if (msg.kind === "frame") {
+        const fr = await getFrames(key);
+        const st = await getStats(key);
+        if (id !== "none" && !frameOk(st, id, fr.owned)) return send(c, { t: "frames", owned: fr.owned, eq: fr.eq, rating: Math.round(st.rating) });
+        st.frame = id;
+        await saveStats(key, st);
+        delete pfpCache[key];
+        return send(c, { t: "frames", owned: fr.owned, eq: id, rating: Math.round(st.rating) });
+      }
+      const kind = msg.kind === "load" ? "load" : msg.kind === "note" ? "note" : "char";
+      const reply = kind === "load" ? "loads" : kind === "note" ? "notes" : "chars";
+      const ch = kind === "load" ? await getLoads(key) : kind === "note" ? await getNotes(key) : await getChars(key);
       if (!ch.owned.includes(id)) return send(c, { t: reply, owned: ch.owned, eq: ch.eq });
       ch.eq = id;
-      if (isLoad) await saveLoads(key, ch);
+      if (kind === "load") await saveLoads(key, ch);
+      else if (kind === "note") await saveNotes(key, ch);
       else await saveChars(key, ch);
       send(c, { t: reply, owned: ch.owned, eq: ch.eq });
       break;
@@ -2598,6 +2666,11 @@ async function handle(c, msg) {
           const td = todayStats();
           td.songs[room.songName] = (td.songs[room.songName] || 0) + 1;
         }
+        if (msg.data.type === "custom") {
+          // drawn character / stickers id, spectators who join later need it too
+          if (!room.customs) room.customs = {};
+          room.customs[c.sid] = String(msg.data.id || "").slice(0, 40);
+        }
         if (msg.data.type === "char") {
           // picked character, spectators need it too (even ones who join later)
           if (!room.chars) room.chars = {};
@@ -2623,7 +2696,7 @@ async function handle(c, msg) {
           if (!room.party && room.readyBy.has(room.a) && room.readyBy.has(room.b) && !room.songStart) room.songStart = Date.now();
         }
         // spectators see the scores live
-        if (room.spectators.size > 0 && (ty === "score" || ty === "done" || ty === "pick" || ty === "ready" || ty === "char" || ty === "emote")) {
+        if (room.spectators.size > 0 && (ty === "score" || ty === "done" || ty === "pick" || ty === "ready" || ty === "char" || ty === "emote" || ty === "custom")) {
           for (const sid of room.spectators) send(sessions.get(sid), { t: "spec", from: c.name, data: msg.data });
         }
       }
@@ -2860,6 +2933,7 @@ async function handle(c, msg) {
         round: room.round,
         pick: room.specPick || null,
         chars: room.chars ? { a: room.chars[room.a] || null, b: room.chars[room.b] || null } : null,
+        customs: room.customs ? { a: room.customs[room.a] || null, b: room.customs[room.b] || null } : null,
         playing,
         elapsed: playing ? Date.now() - room.songStart : 0,
       });
@@ -2947,7 +3021,7 @@ async function onPoll(body) {
       const td = todayStats();
       if (n > td.peak) td.peak = n;
     }
-    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()) });
+    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()), notes: await getNotes(c.name.toLowerCase()), frames: Object.assign(await getFrames(c.name.toLowerCase()), { rating: Math.round((await getStats(c.name)).rating) }) });
     if (lastAnnounce && Date.now() - lastAnnounce.at < 10 * 60000) send(c, { t: "announce", msg: lastAnnounce.msg, id: lastAnnounce.id });
   }
 
@@ -3083,6 +3157,38 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify(result));
     });
     return;
+  }
+
+  // ---------- customizer: drawn characters / stickers (kept in memory a few hours, players only get them by id)
+  if (req.method === "POST" && req.url.startsWith("/cup")) {
+    let data = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      data += chunk;
+      if (data.length > 400000) req.destroy();
+    });
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      let body = null;
+      try {
+        body = JSON.parse(data || "{}");
+      } catch {}
+      if (!body || typeof body.pack !== "object" || body.pack === null) return res.end(JSON.stringify({ ok: false }));
+      const json = JSON.stringify(body.pack);
+      const id = "p" + crypto.createHash("sha1").update(json).digest("hex").slice(0, 16);
+      customPacks.delete(id);
+      customPacks.set(id, { json, at: Date.now() });
+      while (customPacks.size > CUSTOM_MAX) customPacks.delete(customPacks.keys().next().value);
+      res.end(JSON.stringify({ ok: true, id }));
+    });
+    return;
+  }
+  if (req.method === "GET" && req.url.startsWith("/cget")) {
+    const id = String(new URL(req.url, "http://x").searchParams.get("id") || "");
+    const p = customPacks.get(id);
+    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    if (!p || Date.now() - p.at > CUSTOM_TTL_MS) return res.end(JSON.stringify({ ok: false }));
+    return res.end('{"ok":true,"pack":' + p.json + "}");
   }
 
   // ---------- mod packer endpoints
