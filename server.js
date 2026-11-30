@@ -97,7 +97,7 @@ async function saveChars(key, d) {
 }
 
 // loading screens (same idea as characters, "default" is free)
-const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250 };
+const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250, nunya: 200, bfcracks: 150 };
 const memoryLoads = new Map();
 async function getLoads(key) {
   let d = null;
@@ -116,6 +116,25 @@ async function saveLoads(key, d) {
   else await db(["SET", "loads:" + key, JSON.stringify(d)]).catch(() => {});
 }
 
+// emotes: bought in the shop, nobody owns any for free (no equip, u just own them)
+const SHOP_EMOTES = { bfdance: 150 };
+const memoryEmotes = new Map();
+async function getEmotes(key) {
+  let d = null;
+  if (!DB_URL || !DB_TOKEN) d = memoryEmotes.get(key) || null;
+  else {
+    const v = await db(["GET", "emotes:" + key]).catch(() => null);
+    try { d = v ? JSON.parse(v) : null; } catch { d = null; }
+  }
+  const owned = [];
+  if (d && Array.isArray(d.owned)) for (const id of d.owned) if (Object.prototype.hasOwnProperty.call(SHOP_EMOTES, id) && !owned.includes(id)) owned.push(id);
+  return { owned, eq: "" };
+}
+async function saveEmotes(key, d) {
+  if (!DB_URL || !DB_TOKEN) memoryEmotes.set(key, d);
+  else await db(["SET", "emotes:" + key, JSON.stringify({ owned: d.owned })]).catch(() => {});
+}
+
 // removes an account + its rank, friends, requests, badge (used by delete + rename)
 async function deleteAccount(key) {
   for (const f of await getFriends(key)) await setFriend(f, key, false);
@@ -131,7 +150,8 @@ async function deleteAccount(key) {
   memoryTokens.delete(key);
   memoryChars.delete(key);
   memoryLoads.delete(key);
-  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:", "tokens:", "chars:", "loads:"]) await db(["DEL", k + key]).catch(() => {});
+  memoryEmotes.delete(key);
+  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:", "tokens:", "chars:", "loads:", "emotes:"]) await db(["DEL", k + key]).catch(() => {});
   await db(["ZREM", "lb", key]).catch(() => {});
   await db(["HDEL", "badges", key]).catch(() => {});
 }
@@ -490,7 +510,8 @@ async function pfpFor(key) {
 }
 
 // profile pictures (character icons from the base game)
-const PFPS = ["default1", "default2", "default3", "boyfriend", "girlfriend", "dad", "mom", "pico", "darnell", "nene", "tankman", "otis", "sky", "kids", "garcello", "hex", "whitty", "nonsense", "pink", "qt", "red"];
+// every built in picture the mod has (images/online/pfp/profilePicture-<id>.png). a picture missing here gets refused
+const PFPS = ["default1", "default2", "default3", "boyfriend", "girlfriend", "dad", "mom", "pico", "darnell", "nene", "tankman", "otis", "sky", "bambi", "beta", "bob", "carol", "dave", "garcello", "hex", "jads", "kids", "nonsense", "pink", "qt", "red", "ron", "servente", "sunky", "whitty", "bfbutbad"];
 const OLD_PFPS = { bf: "boyfriend", gf: "girlfriend", dad: "dad", mom: "mom", pico: "pico", darnell: "darnell", nene: "nene", tankman: "tankman" };
 function pfpOf(st) {
   const p = OLD_PFPS[st.pfp] || st.pfp;
@@ -743,6 +764,7 @@ async function renameAccount(oldKey, newName) {
   }
   await saveChars(newKey, await getChars(oldKey));
   await saveLoads(newKey, await getLoads(oldKey));
+  await saveEmotes(newKey, await getEmotes(oldKey));
   const tok = await getTokens(oldKey);
   if (tok !== 0) {
     if (DB_URL && DB_TOKEN) await db(["SET", "tokens:" + newKey, String(tok)]).catch(() => {});
@@ -1390,15 +1412,50 @@ function lobbyMembers(code) {
   return entry.members.map((sid) => sessions.get(sid));
 }
 
-function sendLobby(code) {
+// what the lobby list / lobby screen shows about a player (sent by newer mods with create / join / list)
+const LOBBY_DEVICES = ["pc", "iphone", "android"];
+function setLobbyInfo(c, msg) {
+  if (typeof msg.device === "string") {
+    const d = msg.device.toLowerCase();
+    c.device = LOBBY_DEVICES.includes(d) ? d : c.device || "";
+  }
+  if (typeof msg.lang === "string") c.lobbyLang = chatLang(msg.lang);
+  if (Array.isArray(msg.mods)) c.mods = msg.mods.slice(0, 300).map((m) => String(m).toLowerCase().slice(0, 60)).filter((m) => m);
+}
+
+function lobbyPlayerInfo(s, name, isHost) {
+  return {
+    name: s ? s.name : name,
+    pfp: pfpCache[String(name).toLowerCase()] || "default1",
+    device: (s && s.device) || "",
+    lang: (s && s.lobbyLang) || "en",
+    host: isHost,
+  };
+}
+
+function sendLobby(code, extra) {
   const entry = privateRooms.get(code);
   if (!entry) return;
   const host = findSessionByName(entry.name);
   const members = lobbyMembers(code);
   const players = [entry.name, ...members.map((m) => m.name)];
   const pfps = players.map((n) => pfpCache[n.toLowerCase()] || "default1");
-  if (host && host.hostCode === code) send(host, { t: "lobby", code, host: entry.name, players, pfps, you: "host" });
-  for (const m of members) send(m, { t: "lobby", code, host: entry.name, players, pfps, you: "member" });
+  const everyone = [host && host.hostCode === code ? host : null, ...members];
+  const info = [lobbyPlayerInfo(everyone[0], entry.name, true), ...members.map((m) => lobbyPlayerInfo(m, m.name, false))];
+  const settings = { mode: entry.mode || "bo3", winBy: entry.winBy || "acc", public: !!entry.public };
+  const base = { t: "lobby", code, host: entry.name, players, pfps, info, settings, ...(extra || {}) };
+  // per person: how many OTHER people in the lobby have each of their mods
+  const modCounts = (me) => {
+    const out = [];
+    for (const k of me.mods || []) {
+      let n = 0;
+      for (const o of everyone) if (o && o !== me && (o.mods || []).includes(k)) n++;
+      out.push({ k, n });
+    }
+    return out;
+  };
+  if (host && host.hostCode === code) send(host, { ...base, you: "host", modCounts: modCounts(host) });
+  for (const m of members) send(m, { ...base, you: "member", modCounts: modCounts(m) });
 }
 
 function leaveLobby(c) {
@@ -1456,6 +1513,7 @@ function makeParty(players, opts = {}) {
     ranked: false,
     private: !!opts.private,
     bestOf: 1,
+    winBy: opts.winBy === "score" ? "score" : "acc",
     wins: {},
     round: 1,
     reports: {},
@@ -1535,17 +1593,18 @@ async function decidePartyRound(room) {
   room.inSong = false;
   room.songStart = 0;
   room.readyBy = new Set();
-  let best = -1;
+  let best = null;
   let winner = null;
   let tie = false;
   for (const sid of room.slots) {
     const r = room.reports[sid];
     if (!r) continue;
-    if (r.score > best) {
-      best = r.score;
+    const cmp = best ? compareReports(r, best, room.winBy) : 1;
+    if (cmp > 0) {
+      best = r;
       winner = sid;
       tie = false;
-    } else if (r.score === best) tie = true;
+    } else if (cmp === 0) tie = true;
   }
   if (tie) winner = null;
   if (winner) room.wins[winner]++;
@@ -1642,12 +1701,27 @@ function rewardWin(sid) {
     .catch((e) => console.log("win tokens failed:", e.message));
 }
 
+// who did better: higher accuracy wins, same accuracy = higher score (old mods without accuracy = score only)
+// returns >0 if a is better, <0 if b is better, 0 = tie
+function compareReports(a, b, winBy) {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  if (winBy !== "score" && a.acc != null && b.acc != null && a.acc !== b.acc) return a.acc - b.acc;
+  return a.score - b.score;
+}
+
 // ---------- best of 3: both players report their score after each song
 async function onResult(c, msg) {
   const room = rooms.get(c.room);
   if (!room) return;
   if (room.over) resetSeries(room);
-  room.reports[c.sid] = { score: Math.max(0, Number(msg.score) || 0), misses: Math.max(0, Number(msg.misses) || 0) };
+  const acc = Number(msg.acc);
+  room.reports[c.sid] = {
+    score: Math.max(0, Number(msg.score) || 0),
+    misses: Math.max(0, Number(msg.misses) || 0),
+    acc: Number.isFinite(acc) ? Math.max(0, Math.min(100, acc)) : null,
+  };
   if (room.party) {
     if (partyActive(room).every((sid) => room.reports[sid])) decidePartyRound(room);
     else if (!room.timer) room.timer = setTimeout(() => decidePartyRound(room), 60000);
@@ -1684,7 +1758,8 @@ async function decideRound(room) {
   room.reports = {};
   const sa = ra ? ra.score : -1;
   const sb = rb ? rb.score : -1;
-  const winner = sa > sb ? room.a : sb > sa ? room.b : null;
+  const cmp = compareReports(ra, rb, room.winBy);
+  const winner = cmp > 0 ? room.a : cmp < 0 ? room.b : null;
   if (winner) room.wins[winner]++;
   const roundNo = room.round++;
   const need = room.bestOf === 1 ? 1 : 2;
@@ -1759,6 +1834,7 @@ function makeMatch(a, b, isPrivate, opts) {
     inSong: false,
     timer: null,
     spectators: new Set(),
+    winBy: opts.winBy === "score" ? "score" : "acc",
   };
   rooms.set(roomId, room);
   a.room = b.room = roomId;
@@ -1916,10 +1992,25 @@ async function handle(c, msg) {
       closeHostedRoom(c);
       const code = newRoomCode();
       if (!code) return send(c, { t: "error", code: "room", msg: "couldnt make a room, try again" });
-      privateRooms.set(code, { name: c.name, made: Date.now(), rules: cleanRules(msg.rules) });
+      setLobbyInfo(c, msg);
+      privateRooms.set(code, {
+        name: c.name,
+        made: Date.now(),
+        rules: cleanRules(msg.rules),
+        // lobbies (newer mods): shown in the list if public. old mods = private code room like before
+        public: msg.public === true,
+        mode: msg.mode === "classic" ? "classic" : "bo3",
+        winBy: msg.winBy === "score" ? "score" : "acc",
+        lobby: msg.lobby === true,
+        chat: [],
+      });
       c.hostCode = code;
       console.log(`room ${code} made by ${c.name}`);
       send(c, { t: "room_created", code });
+      if (msg.lobby === true) {
+        await pfpFor(c.name);
+        sendLobby(code);
+      }
       break;
     }
     case "join_friend": {
@@ -1949,6 +2040,7 @@ async function handle(c, msg) {
       const host = findSessionByName(entry.name);
       if (!host || host.hostCode !== code || host.room)
         return send(c, { t: "error", code: "room", msg: entry.name + " isnt in the room rn.\ntell them to keep FNF open on the room screen" });
+      setLobbyInfo(c, msg);
       if (c.inLobby === code) return sendLobby(code);
       if (lobbyMembers(code).length >= 3) return send(c, { t: "error", code: "room", msg: "room " + code + " is full (4 players max)" });
       leaveQueue(c);
@@ -1960,7 +2052,67 @@ async function handle(c, msg) {
       console.log(`${c.name} joined room ${code}`);
       await pfpFor(c.name);
       await pfpFor(entry.name);
-      sendLobby(code);
+      sendLobby(code, { chat: (entry.chat || []).slice(-30) });
+      break;
+    }
+    case "list_lobbies": {
+      // the public lobby list: host, device, language, mode, how many players, how many mods u share with the host
+      setLobbyInfo(c, msg);
+      const mine = new Set(c.mods || []);
+      const list = [];
+      for (const [code, entry] of privateRooms) {
+        if (!entry.public) continue;
+        const host = findSessionByName(entry.name);
+        if (!host || host.hostCode !== code || host.room) continue;
+        const members = lobbyMembers(code);
+        let matching = 0;
+        for (const k of host.mods || []) if (mine.has(k)) matching++;
+        list.push({
+          code,
+          host: entry.name,
+          pfp: pfpCache[entry.name.toLowerCase()] || "default1",
+          device: host.device || "",
+          lang: host.lobbyLang || "en",
+          mode: members.length >= 2 ? "party" : entry.mode || "bo3",
+          n: members.length + 1,
+          max: 4,
+          matching,
+          made: entry.made,
+        });
+      }
+      list.sort((x, y) => y.made - x.made);
+      send(c, { t: "lobbies", list: list.slice(0, 50) });
+      break;
+    }
+    case "lobby_set": {
+      // host changes the lobby settings
+      const entry = c.hostCode ? privateRooms.get(c.hostCode) : null;
+      if (!entry) return;
+      if (msg.mode === "classic" || msg.mode === "bo3") entry.mode = msg.mode;
+      if (msg.winBy === "acc" || msg.winBy === "score") entry.winBy = msg.winBy;
+      if (typeof msg.public === "boolean") entry.public = msg.public;
+      sendLobby(c.hostCode);
+      break;
+    }
+    case "lobby_chat": {
+      const code = c.hostCode || c.inLobby;
+      const entry = code ? privateRooms.get(code) : null;
+      if (!entry) return;
+      const text = String(msg.text || "").replace(/[\r\n]+/g, " ").slice(0, 120).trim();
+      if (!text) return;
+      const mute = await getKV("mutes", c.name.toLowerCase());
+      if (mute && (!mute.until || Date.now() < mute.until)) return send(c, { t: "friend_msg", msg: "ur muted" + (mute.until ? " for " + timeLeft(mute.until) : "") });
+      const lto = await timeoutMsg(c);
+      if (lto) return send(c, { t: "friend_msg", msg: lto });
+      if (Date.now() - (c.lastL || 0) < 1000) return;
+      c.lastL = Date.now();
+      const m = { from: c.name, text: filterText(text) };
+      entry.chat = entry.chat || [];
+      entry.chat.push(m);
+      if (entry.chat.length > 30) entry.chat.shift();
+      const host = findSessionByName(entry.name);
+      if (host && host.hostCode === code) send(host, { t: "lobby_chat", ...m });
+      for (const mem of lobbyMembers(code)) send(mem, { t: "lobby_chat", ...m });
       break;
     }
     case "start_room": {
@@ -1974,8 +2126,10 @@ async function handle(c, msg) {
       entry.members = [];
       privateRooms.delete(code);
       c.hostCode = null;
-      if (members.length === 1) makeMatch(c, members[0], true, { rules });
-      else makeParty([c, ...members], { private: true, rules });
+      const winBy = entry.winBy || "acc";
+      const bestOf = entry.mode === "classic" ? 1 : 3;
+      if (members.length === 1) makeMatch(c, members[0], true, { rules, bestOf, winBy });
+      else makeParty([c, ...members], { private: true, rules, winBy });
       break;
     }
     // ---------- owner tools (server checks the account, the mod alone cant do anything)
@@ -2201,14 +2355,17 @@ async function handle(c, msg) {
     case "shop_buy": {
       const key = c.name.toLowerCase();
       const id = String(msg.id || "");
-      const isLoad = msg.kind === "load";
-      const price = (isLoad ? SHOP_LOADS : SHOP_CHARS)[id];
-      const reply = isLoad ? "loads" : "chars";
-      if (price === undefined || !Object.prototype.hasOwnProperty.call(isLoad ? SHOP_LOADS : SHOP_CHARS, id)) return send(c, { t: "shop_msg", msg: "that doesnt exist" });
+      const kind = msg.kind === "load" ? "load" : msg.kind === "emote" ? "emote" : "char";
+      const table = kind === "load" ? SHOP_LOADS : kind === "emote" ? SHOP_EMOTES : SHOP_CHARS;
+      const getK = kind === "load" ? getLoads : kind === "emote" ? getEmotes : getChars;
+      const saveK = kind === "load" ? saveLoads : kind === "emote" ? saveEmotes : saveChars;
+      const reply = kind === "load" ? "loads" : kind === "emote" ? "emotes" : "chars";
+      if (!Object.prototype.hasOwnProperty.call(table, id)) return send(c, { t: "shop_msg", msg: "that doesnt exist" });
+      const price = table[id];
       if (c.buying) return;
       c.buying = true;
       try {
-        const ch = isLoad ? await getLoads(key) : await getChars(key);
+        const ch = await getK(key);
         if (ch.owned.includes(id)) {
           send(c, { t: reply, owned: ch.owned, eq: ch.eq });
           return send(c, { t: "shop_msg", msg: "u already have that one" });
@@ -2217,11 +2374,10 @@ async function handle(c, msg) {
         if (have < price) return send(c, { t: "shop_msg", msg: "u need " + (price - have) + " more funk tokens" });
         await addTokens(key, -price);
         ch.owned.push(id);
-        if (isLoad) await saveLoads(key, ch);
-        else await saveChars(key, ch);
+        await saveK(key, ch);
         console.log(`${key} bought ${id} for ${price} tokens`);
         send(c, { t: reply, owned: ch.owned, eq: ch.eq });
-        send(c, { t: "shop_msg", ok: true, msg: "bought it! tap EQUIP to use it" });
+        send(c, { t: "shop_msg", ok: true, msg: kind === "emote" ? "bought it! use it in a match with the emote button" : "bought it! tap EQUIP to use it" });
       } finally {
         c.buying = false;
       }
@@ -2442,6 +2598,11 @@ async function handle(c, msg) {
           const td = todayStats();
           td.songs[room.songName] = (td.songs[room.songName] || 0) + 1;
         }
+        if (msg.data.type === "char") {
+          // picked character, spectators need it too (even ones who join later)
+          if (!room.chars) room.chars = {};
+          room.chars[c.sid] = String(msg.data.id || "").slice(0, 30);
+        }
         if (msg.data.type === "score" || msg.data.type === "done") {
           if (!room.scores) room.scores = {};
           room.scores[c.sid] = Number(msg.data.score) || 0;
@@ -2462,7 +2623,7 @@ async function handle(c, msg) {
           if (!room.party && room.readyBy.has(room.a) && room.readyBy.has(room.b) && !room.songStart) room.songStart = Date.now();
         }
         // spectators see the scores live
-        if (room.spectators.size > 0 && (ty === "score" || ty === "done" || ty === "pick" || ty === "ready")) {
+        if (room.spectators.size > 0 && (ty === "score" || ty === "done" || ty === "pick" || ty === "ready" || ty === "char" || ty === "emote")) {
           for (const sid of room.spectators) send(sessions.get(sid), { t: "spec", from: c.name, data: msg.data });
         }
       }
@@ -2698,6 +2859,7 @@ async function handle(c, msg) {
         wins: [room.wins[room.a], room.wins[room.b]],
         round: room.round,
         pick: room.specPick || null,
+        chars: room.chars ? { a: room.chars[room.a] || null, b: room.chars[room.b] || null } : null,
         playing,
         elapsed: playing ? Date.now() - room.songStart : 0,
       });
@@ -2785,7 +2947,7 @@ async function onPoll(body) {
       const td = todayStats();
       if (n > td.peak) td.peak = n;
     }
-    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()) });
+    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()) });
     if (lastAnnounce && Date.now() - lastAnnounce.at < 10 * 60000) send(c, { t: "announce", msg: lastAnnounce.msg, id: lastAnnounce.id });
   }
 
