@@ -86,7 +86,18 @@ async function addTokens(key, amount) {
 // account and gives TOKENS_PER_DOLLAR tokens for every 1 (dollar / euro / whatever ur ko-fi uses).
 const KOFI_TOKEN = process.env.KOFI_TOKEN || "";
 const KOFI_URL = process.env.KOFI_URL || "";
-const TOKENS_PER_DOLLAR = 500;
+const FM_PER_DOLLAR = 10; // FridayMoney for every 1 paid on ko-fi
+// pay more = bonus on top (a DEAL): from this many dollars up, this much % extra
+const FM_BONUS = [
+  { from: 50, pct: 30 },
+  { from: 20, pct: 20 },
+  { from: 10, pct: 10 },
+];
+function fmFor(amount) {
+  let pct = 0;
+  for (const b of FM_BONUS) if (amount >= b.from) { pct = b.pct; break; }
+  return Math.floor(amount * FM_PER_DOLLAR * (1 + pct / 100));
+}
 const paidMemory = new Set();
 const unclaimed = []; // payments where we couldnt find the name (owner can give them by hand)
 
@@ -111,18 +122,38 @@ async function onKofiPaid(d) {
   } else first = (await db(["SET", "paid:" + d.kofi_transaction_id, "1", "NX"])) === "OK";
   if (!first) return;
   const key = await kofiFindAccount(d);
-  const tokens = Math.floor(amount * TOKENS_PER_DOLLAR);
+  const tokens = fmFor(amount); // FridayMoney (with the bonus)
   if (!key) {
     unclaimed.push({ at: Date.now(), from: String(d.from_name || ""), msg: String(d.message || "").slice(0, 100), amount, tokens });
     if (unclaimed.length > 50) unclaimed.shift();
     console.log(`ko-fi payment ${d.kofi_transaction_id} (${amount} ${d.currency}) from ${d.from_name}: no account name found in "${d.message}"`);
     return;
   }
-  await addTokens(key, tokens);
-  console.log(`${key} bought ${tokens} funk tokens on ko-fi (${amount} ${d.currency})`);
+  await addFM(key, tokens);
+  console.log(`${key} bought ${tokens} FridayMoney on ko-fi (${amount} ${d.currency})`);
   const s = findSessionByName(key);
-  if (s) send(s, { t: "buy_done", msg: "thanks! +" + tokens + " funk tokens" });
+  if (s) send(s, { t: "buy_done", msg: "thanks! +" + tokens + " FridayMoney" });
 }
+
+// FridayMoney: the money u buy with real money (ko-fi), or get in ranked (+1 win, -2 loss, can go negative)
+const memoryFM = new Map();
+async function getFM(key) {
+  if (!DB_URL || !DB_TOKEN) return memoryFM.get(key) || 0;
+  const v = await db(["GET", "fm:" + key]).catch(() => null);
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? n : 0;
+}
+async function addFM(key, amount) {
+  key = String(key).toLowerCase();
+  const n = (await getFM(key)) + Math.round(amount);
+  if (!DB_URL || !DB_TOKEN) memoryFM.set(key, n);
+  else await db(["SET", "fm:" + key, String(n)]).catch(() => {});
+  const s = findSessionByName(key);
+  if (s) send(s, { t: "fm", n });
+  return n;
+}
+const FM_WIN = 1;
+const FM_LOSS = 2;
 
 // shop characters: id -> price in funk tokens (bf is free, everyone has it)
 const SHOP_CHARS = { bf: 0, pico: 100, dad: 150, spooky: 150, tankman: 200, mom: 250, monster: 300, senpai: 300, darnell: 350, gf: 500 };
@@ -250,7 +281,7 @@ async function deleteAccount(key) {
   memoryChars.delete(key);
   memoryLoads.delete(key);
   memoryEmotes.delete(key);
-  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:", "tokens:", "chars:", "loads:", "emotes:", "notes:", "frames:"]) await db(["DEL", k + key]).catch(() => {});
+  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:", "tokens:", "chars:", "loads:", "emotes:", "notes:", "frames:", "fm:"]) await db(["DEL", k + key]).catch(() => {});
   await db(["ZREM", "lb", key]).catch(() => {});
   await db(["HDEL", "badges", key]).catch(() => {});
 }
@@ -953,10 +984,13 @@ async function applyRanked(winName, loseName) {
   sl.streak = 0;
   await saveStats(winName, sw);
   await saveStats(loseName, sl);
+  // FridayMoney: +1 for the win, -2 for the loss (can go under 0)
+  await addFM(winName, FM_WIN);
+  await addFM(loseName, -FM_LOSS);
   console.log(`ranked: ${winName} beat ${loseName} (+/-${delta})`);
   return {
-    win: { change: delta, rating: Math.round(sw.rating), rank: rankName(sw.rating) },
-    lose: { change: -delta, rating: Math.round(sl.rating), rank: rankName(sl.rating) },
+    win: { change: delta, rating: Math.round(sw.rating), rank: rankName(sw.rating), fm: FM_WIN },
+    lose: { change: -delta, rating: Math.round(sl.rating), rank: rankName(sl.rating), fm: -FM_LOSS },
   };
 }
 
@@ -2490,7 +2524,7 @@ async function handle(c, msg) {
       break;
     }
     case "token_packs":
-      return send(c, { t: "token_packs", ready: !!(KOFI_TOKEN && KOFI_URL), url: KOFI_URL, rate: TOKENS_PER_DOLLAR });
+      return send(c, { t: "token_packs", ready: !!(KOFI_TOKEN && KOFI_URL), url: KOFI_URL, rate: FM_PER_DOLLAR, bonus: FM_BONUS });
     case "shop_equip": {
       const key = c.name.toLowerCase();
       const id = String(msg.id || "");
@@ -2521,9 +2555,10 @@ async function handle(c, msg) {
       if (!(await getAccount(key))) return send(c, { t: "admin_done", msg: "no account called " + msg.name });
       const amount = Math.max(-1e9, Math.min(1e9, Math.round(Number(msg.amount) || 0)));
       if (!amount) return send(c, { t: "admin_done", msg: "type a number like 100 or -100" });
-      const n = await addTokens(key, amount);
-      console.log(`owner ${amount > 0 ? "gave" : "took"} ${Math.abs(amount)} tokens ${amount > 0 ? "to" : "from"} ${key} (now ${n})`);
-      send(c, { t: "admin_done", msg: (amount > 0 ? "gave " + amount + " funk tokens to " : "took " + -amount + " funk tokens from ") + displayName(key) + ", they have " + n + " now" });
+      const what = msg.fm === true ? "FridayMoney" : "funk tokens";
+      const n = msg.fm === true ? await addFM(key, amount) : await addTokens(key, amount);
+      console.log(`owner ${amount > 0 ? "gave" : "took"} ${Math.abs(amount)} ${what} ${amount > 0 ? "to" : "from"} ${key} (now ${n})`);
+      send(c, { t: "admin_done", msg: (amount > 0 ? "gave " + amount + " " + what + " to " : "took " + -amount + " " + what + " from ") + displayName(key) + ", they have " + n + " now" });
       break;
     }
     case "admin_setrating": {
@@ -3074,7 +3109,7 @@ async function onPoll(body) {
       const td = todayStats();
       if (n > td.peak) td.peak = n;
     }
-    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()), notes: await getNotes(c.name.toLowerCase()), frames: Object.assign(await getFrames(c.name.toLowerCase()), { rating: Math.round((await getStats(c.name)).rating) }) });
+    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()), notes: await getNotes(c.name.toLowerCase()), frames: Object.assign(await getFrames(c.name.toLowerCase()), { rating: Math.round((await getStats(c.name)).rating) }), fm: await getFM(c.name.toLowerCase()) });
     if (lastAnnounce && Date.now() - lastAnnounce.at < 10 * 60000) send(c, { t: "announce", msg: lastAnnounce.msg, id: lastAnnounce.id });
   }
 
