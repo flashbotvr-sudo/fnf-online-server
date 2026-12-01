@@ -79,6 +79,51 @@ async function addTokens(key, amount) {
   return n;
 }
 
+// ------------------------------------------------------------ buying funk tokens with real money (Ko-fi)
+// on ko-fi.com: Settings > More > API > Webhook URL = this server + "/kofi-webhook", then copy the
+// Verification Token. Render > Environment needs KOFI_TOKEN (that token) and KOFI_URL (ur ko-fi page link).
+// players pay on ur ko-fi page and write their FNF Online name in the message, the server finds the
+// account and gives TOKENS_PER_DOLLAR tokens for every 1 (dollar / euro / whatever ur ko-fi uses).
+const KOFI_TOKEN = process.env.KOFI_TOKEN || "";
+const KOFI_URL = process.env.KOFI_URL || "";
+const TOKENS_PER_DOLLAR = 500;
+const paidMemory = new Set();
+const unclaimed = []; // payments where we couldnt find the name (owner can give them by hand)
+
+/** finds an account name written in the ko-fi message (or the name they paid with) */
+async function kofiFindAccount(d) {
+  const words = (String(d.message || "") + " " + String(d.from_name || "")).split(/[^A-Za-z0-9_\-]+/).filter((w) => w.length >= 3 && w.length <= 16);
+  for (const w of words) {
+    const acct = await getAccount(w.toLowerCase()).catch(() => null);
+    if (acct) return w.toLowerCase();
+  }
+  return null;
+}
+
+async function onKofiPaid(d) {
+  if (!d || !d.kofi_transaction_id) return;
+  const amount = Number(d.amount) || 0;
+  if (amount <= 0) return;
+  let first;
+  if (!DB_URL || !DB_TOKEN) {
+    first = !paidMemory.has(d.kofi_transaction_id);
+    paidMemory.add(d.kofi_transaction_id);
+  } else first = (await db(["SET", "paid:" + d.kofi_transaction_id, "1", "NX"])) === "OK";
+  if (!first) return;
+  const key = await kofiFindAccount(d);
+  const tokens = Math.floor(amount * TOKENS_PER_DOLLAR);
+  if (!key) {
+    unclaimed.push({ at: Date.now(), from: String(d.from_name || ""), msg: String(d.message || "").slice(0, 100), amount, tokens });
+    if (unclaimed.length > 50) unclaimed.shift();
+    console.log(`ko-fi payment ${d.kofi_transaction_id} (${amount} ${d.currency}) from ${d.from_name}: no account name found in "${d.message}"`);
+    return;
+  }
+  await addTokens(key, tokens);
+  console.log(`${key} bought ${tokens} funk tokens on ko-fi (${amount} ${d.currency})`);
+  const s = findSessionByName(key);
+  if (s) send(s, { t: "buy_done", msg: "thanks! +" + tokens + " funk tokens" });
+}
+
 // shop characters: id -> price in funk tokens (bf is free, everyone has it)
 const SHOP_CHARS = { bf: 0, pico: 100, dad: 150, spooky: 150, tankman: 200, mom: 250, monster: 300, senpai: 300, darnell: 350, gf: 500 };
 const memoryChars = new Map();
@@ -2047,7 +2092,8 @@ async function handle(c, msg) {
         return send(c, { t: "room_created", code: want });
       }
       closeHostedRoom(c);
-      const code = newRoomCode();
+      // came back after the room was cleaned up: give them the same code again if nobody took it
+      const code = want && /^[A-Z]{5}$/.test(want) && !privateRooms.has(want) ? want : newRoomCode();
       if (!code) return send(c, { t: "error", code: "room", msg: "couldnt make a room, try again" });
       setLobbyInfo(c, msg);
       privateRooms.set(code, {
@@ -2086,7 +2132,9 @@ async function handle(c, msg) {
         if (jto) return send(c, { t: "error", code: "room", msg: jto });
       }
       if (serverConfig.maintenance && !isOwnerName(c.name)) return send(c, { t: "error", code: "room", msg: "Server under maintenance, be back soon!" });
-      const code = String(msg.code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      // codes are letters only, but in the digital font some letters look like numbers (S = 5, B = 8...)
+      const LOOKS = { 0: "D", 1: "L", 2: "Z", 4: "A", 5: "S", 6: "G", 7: "T", 8: "B", 9: "G", 3: "E" };
+      const code = String(msg.code || "").toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/[0-9]/g, (d) => LOOKS[d] || d).replace(/O/g, "D").replace(/I/g, "L");
       const entry = privateRooms.get(code);
       if (!entry) {
         console.log(`join ${code} by ${c.name}: no such room (rooms: ${[...privateRooms.keys()].join(",") || "none"})`);
@@ -2441,6 +2489,8 @@ async function handle(c, msg) {
       }
       break;
     }
+    case "token_packs":
+      return send(c, { t: "token_packs", ready: !!(KOFI_TOKEN && KOFI_URL), url: KOFI_URL, rate: TOKENS_PER_DOLLAR });
     case "shop_equip": {
       const key = c.name.toLowerCase();
       const id = String(msg.id || "");
@@ -2955,6 +3005,9 @@ async function handle(c, msg) {
       break;
     }
     case "bye":
+      // the game also says bye when its connection drops (phone app in the background, bad wifi).
+      // keep their room so the code still works when they come back (leaving on purpose sends "cancel" first)
+      c.hostCode = null;
       removeSession(c);
       break;
     default:
@@ -3155,6 +3208,31 @@ const server = http.createServer((req, res) => {
       }
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify(result));
+    });
+    return;
+  }
+
+  // ---------- Ko-fi: they call this when someone pays (form data: data=<json>)
+  if (req.method === "POST" && req.url.startsWith("/kofi-webhook")) {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 200000) req.destroy();
+    });
+    req.on("end", async () => {
+      try {
+        const d = JSON.parse(new URLSearchParams(raw).get("data") || "{}");
+        if (!KOFI_TOKEN || d.verification_token !== KOFI_TOKEN) {
+          res.writeHead(401);
+          return res.end("bad token");
+        }
+        await onKofiPaid(d);
+      } catch (e) {
+        console.log("ko-fi webhook error:", e.message);
+      }
+      res.writeHead(200);
+      res.end("ok");
     });
     return;
   }
