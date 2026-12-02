@@ -207,7 +207,7 @@ async function fmShopState(key) {
 }
 
 // shop characters: id -> price in funk tokens (bf is free, everyone has it)
-const SHOP_CHARS = { bf: 0, pico: 100, dad: 150, spooky: 150, tankman: 200, mom: 250, monster: 300, senpai: 300, darnell: 350, gf: 500 };
+const SHOP_CHARS = { bf: 0, pico: 100, dad: 150, spooky: 150, tankman: 200, mom: 250, monster: 300, senpai: 300, "bf-pixel": 250, "bf-christmas": 200, "bf-car": 150, "bf-dark": 200, "bf-holding-gf": 300, "pico-playable": 150, "pico-pixel": 250, "pico-christmas": 200, "pico-dark": 200, "pico-holding-nene": 300, "spooky-dark": 200, "mom-car": 250, "parents-christmas": 400, "monster-christmas": 350, "senpai-angry": 300, spirit: 400, "tankman-bloody": 250, "neo-bf": 400, "neo-bf-christmas": 300, "neo-bf-car": 250, "neo-bf-dark": 300, darnell: 350 }; // gf was removed from the shop
 const memoryChars = new Map();
 async function getChars(key) {
   let d = null;
