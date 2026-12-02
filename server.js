@@ -1,3 +1,4 @@
+// FNF Online server - build 2026-12-01 (party characters, FridayMoney swap 10 FM = 100 tokens)
 // FNF Online matchmaking + relay server (HTTP version)
 // Works on normal web hosts like Render, and locally for testing.
 // No npm packages needed. Run: node server.js   (PORT env var to change port, default 7777)
@@ -15,7 +16,7 @@ const { Readable } = require("stream");
 const { pipeline } = require("stream/promises");
 
 const PORT = Number(process.env.PORT || 7777);
-const PROTOCOL = 24;
+const PROTOCOL = 25;
 const SESSION_TIMEOUT_MS = 90000; // no poll for this long = player is gone (long so installing a big mod doesnt kick u)
 const SONGS = ["bopeebo", "fresh", "dadbattle"]; // songs matches can pick, change whenever
 
