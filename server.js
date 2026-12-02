@@ -155,6 +155,56 @@ async function addFM(key, amount) {
 const FM_WIN = 1;
 const FM_LOSS = 2;
 
+// ---------- FridayMoney shop: name colors, titles (show like badges), swap for tokens, name change
+const FM_ITEMS = {
+  c_red: { kind: "color", v: "red", price: 20 },
+  c_orange: { kind: "color", v: "orange", price: 20 },
+  c_yellow: { kind: "color", v: "yellow", price: 20 },
+  c_green: { kind: "color", v: "green", price: 20 },
+  c_cyan: { kind: "color", v: "cyan", price: 20 },
+  c_blue: { kind: "color", v: "blue", price: 20 },
+  c_purple: { kind: "color", v: "purple", price: 20 },
+  c_pink: { kind: "color", v: "pink", price: 20 },
+  c_gold: { kind: "color", v: "gold", price: 50 },
+  c_rainbow: { kind: "color", v: "rainbow", price: 100 },
+  t_funky: { kind: "title", v: "FUNKY", price: 30 },
+  t_supporter: { kind: "title", v: "SUPPORTER", price: 30 },
+  t_beatboss: { kind: "title", v: "BEAT BOSS", price: 50 },
+  t_legend: { kind: "title", v: "LEGEND", price: 60 },
+  t_goat: { kind: "title", v: "GOAT", price: 80 },
+  t_rich: { kind: "title", v: "RICH", price: 150 },
+};
+const FM_SWAP = { fm: 10, tokens: 100 }; // 10 FridayMoney -> 100 funk tokens (1 FM = 10)
+const FM_RENAME = 50;
+const NAME_COLORS = ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "gold", "rainbow"];
+let titleCache = {}; // name -> bought title (shown like a badge, an owner badge wins)
+const memoryFMShop = new Map();
+async function getFMShop(key) {
+  let d = null;
+  if (!DB_URL || !DB_TOKEN) d = memoryFMShop.get(key) || null;
+  else {
+    const v = await db(["GET", "fmshop:" + key]).catch(() => null);
+    try { d = v ? JSON.parse(v) : null; } catch { d = null; }
+  }
+  const owned = [];
+  if (d && Array.isArray(d.owned)) for (const id of d.owned) if (FM_ITEMS[id] && !owned.includes(id)) owned.push(id);
+  return { owned };
+}
+async function saveFMShop(key, d) {
+  if (!DB_URL || !DB_TOKEN) memoryFMShop.set(key, { owned: d.owned });
+  else await db(["SET", "fmshop:" + key, JSON.stringify({ owned: d.owned })]).catch(() => {});
+}
+async function fmShopState(key) {
+  const d = await getFMShop(key);
+  const st = await getStats(key);
+  const title = titleCache[key] || "";
+  let tId = "";
+  for (const [id, it] of Object.entries(FM_ITEMS)) if (it.kind === "title" && it.v === title) tId = id;
+  let cId = "";
+  for (const [id, it] of Object.entries(FM_ITEMS)) if (it.kind === "color" && it.v === st.ncolor) cId = id;
+  return { t: "fmshop", owned: d.owned, color: cId, title: tId, fm: await getFM(key) };
+}
+
 // shop characters: id -> price in funk tokens (bf is free, everyone has it)
 const SHOP_CHARS = { bf: 0, pico: 100, dad: 150, spooky: 150, tankman: 200, mom: 250, monster: 300, senpai: 300, darnell: 350, gf: 500 };
 const memoryChars = new Map();
@@ -281,9 +331,11 @@ async function deleteAccount(key) {
   memoryChars.delete(key);
   memoryLoads.delete(key);
   memoryEmotes.delete(key);
-  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:", "tokens:", "chars:", "loads:", "emotes:", "notes:", "frames:", "fm:"]) await db(["DEL", k + key]).catch(() => {});
+  for (const k of ["acct:", "stats:", "friends:", "freq:", "unread:", "tokens:", "chars:", "loads:", "emotes:", "notes:", "frames:", "fm:", "fmshop:"]) await db(["DEL", k + key]).catch(() => {});
   await db(["ZREM", "lb", key]).catch(() => {});
   await db(["HDEL", "badges", key]).catch(() => {});
+  await db(["HDEL", "titles", key]).catch(() => {});
+  delete titleCache[key];
 }
 
 // every account name (lowercase -> how they typed it), kept in memory so the owner list is free
@@ -439,7 +491,8 @@ async function banMessage(key) {
 // badges like VIP / TESTER (cached in memory, theres not many)
 let badgeCache = {};
 function badgeOf(name) {
-  return badgeCache[String(name).toLowerCase()] || null;
+  const k = String(name).toLowerCase();
+  return badgeCache[k] || titleCache[k] || null;
 }
 
 // server settings the owner changes in game (maintenance, news popup, blocked mods)
@@ -487,6 +540,7 @@ async function loadConfig() {
     if (!Array.isArray(serverConfig.blockedWords)) serverConfig.blockedWords = [];
     buildWordFilter();
     badgeCache = await getAllKV("badges");
+    titleCache = await getAllKV("titles");
   } catch (e) {
     console.log("config load failed:", e.message);
   }
@@ -648,7 +702,11 @@ function pfpOf(st) {
   const p = OLD_PFPS[st.pfp] || st.pfp;
   const base = PFPS.includes(p) || isCustomPfp(p) ? p : "default1";
   // the frame goes along with the picture so everyone who sees it gets it too
-  return frameOk(st, st.frame) ? base + "#" + st.frame : base;
+  const fr = frameOk(st, st.frame) ? st.frame : "";
+  const col = NAME_COLORS.includes(st.ncolor) ? st.ncolor : "";
+  // "pic#frame|color" (the game reads both, older games just see a picture they dont know the end of)
+  if (!fr && !col) return base;
+  return base + "#" + (fr || "none") + (col ? "|" + col : "");
 }
 
 // ------------------------------------------------------------ custom profile pictures
@@ -903,10 +961,21 @@ async function renameAccount(oldKey, newName) {
     if (DB_URL && DB_TOKEN) await db(["SET", "tokens:" + newKey, String(tok)]).catch(() => {});
     else memoryTokens.set(newKey, tok);
   }
-  const badge = badgeOf(oldKey);
+  const badge = badgeCache[oldKey];
   if (badge) {
     await setKV("badges", newKey, badge);
     badgeCache[newKey] = badge;
+  }
+  // the newer stuff: arrows, frames, FridayMoney + its shop, title
+  await saveNotes(newKey, await getNotes(oldKey));
+  const fr = await getFrames(oldKey);
+  await saveFrames(newKey, fr);
+  const fm = await getFM(oldKey);
+  if (fm !== 0) await addFM(newKey, fm);
+  await saveFMShop(newKey, await getFMShop(oldKey));
+  if (titleCache[oldKey]) {
+    await setKV("titles", newKey, titleCache[oldKey]);
+    titleCache[newKey] = titleCache[oldKey];
   }
   await deleteAccount(oldKey);
   allAccounts.set(newKey, newName);
@@ -2521,6 +2590,69 @@ async function handle(c, msg) {
       } finally {
         c.buying = false;
       }
+      break;
+    }
+    case "fm_shop":
+      return send(c, await fmShopState(c.name.toLowerCase()));
+    case "fm_buy": {
+      const key = c.name.toLowerCase();
+      const id = String(msg.id || "");
+      const it = FM_ITEMS[id];
+      if (!it) return send(c, { t: "shop_msg", msg: "that doesnt exist" });
+      const d = await getFMShop(key);
+      if (d.owned.includes(id)) return send(c, await fmShopState(key));
+      const have = await getFM(key);
+      if (have < it.price) return send(c, { t: "shop_msg", msg: "u need " + (it.price - have) + " more FridayMoney" });
+      await addFM(key, -it.price);
+      d.owned.push(id);
+      await saveFMShop(key, d);
+      console.log(`${key} bought ${id} for ${it.price} FridayMoney`);
+      return send(c, await fmShopState(key));
+    }
+    case "fm_equip": {
+      const key = c.name.toLowerCase();
+      const id = String(msg.id || "");
+      const kind = msg.kind === "title" ? "title" : "color";
+      const d = await getFMShop(key);
+      if (id !== "none" && (!FM_ITEMS[id] || FM_ITEMS[id].kind !== kind || !d.owned.includes(id))) return send(c, await fmShopState(key));
+      if (kind === "color") {
+        const st = await getStats(key);
+        st.ncolor = id === "none" ? "" : FM_ITEMS[id].v;
+        await saveStats(key, st);
+        delete pfpCache[key];
+      } else {
+        const v = id === "none" ? null : FM_ITEMS[id].v;
+        await setKV("titles", key, v);
+        if (v) titleCache[key] = v;
+        else delete titleCache[key];
+      }
+      return send(c, await fmShopState(key));
+    }
+    case "fm_swap": {
+      const key = c.name.toLowerCase();
+      const have = await getFM(key);
+      if (have < FM_SWAP.fm) return send(c, { t: "shop_msg", msg: "u need " + FM_SWAP.fm + " FridayMoney to swap" });
+      await addFM(key, -FM_SWAP.fm);
+      await addTokens(key, FM_SWAP.tokens);
+      console.log(`${key} swapped ${FM_SWAP.fm} FridayMoney for ${FM_SWAP.tokens} tokens`);
+      return send(c, { t: "shop_msg", msg: "swapped! +" + FM_SWAP.tokens + " funk tokens" });
+    }
+    case "fm_rename": {
+      const key = c.name.toLowerCase();
+      const newName = String(msg.name || "").trim();
+      if (isOwnerName(key)) return send(c, { t: "shop_msg", msg: "owners rename from the admin panel" });
+      if ((await getFM(key)) < FM_RENAME) return send(c, { t: "shop_msg", msg: "a name change costs " + FM_RENAME + " FridayMoney" });
+      if (newName.toLowerCase() === key) return send(c, { t: "shop_msg", msg: "thats already ur name" });
+      // pay first, give it back if the name doesnt work
+      await addFM(key, -FM_RENAME);
+      const err = await renameAccount(key, newName);
+      if (err) {
+        await addFM(key, FM_RENAME);
+        return send(c, { t: "shop_msg", msg: err });
+      }
+      console.log(`${key} renamed themselves to ${newName} (FridayMoney)`);
+      send(c, { t: "renamed", name: newName });
+      for (const s2 of [...sessions.values()]) if (s2.name.toLowerCase() === key) kickSession(s2, "ur name is now " + newName + "! log in with it (same password)");
       break;
     }
     case "token_packs":
