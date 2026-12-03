@@ -298,7 +298,7 @@ function frameOk(st, id, owned) {
 }
 
 // emotes: bought in the shop, nobody owns any for free (no equip, u just own them)
-const SHOP_EMOTES = { bfdance: 150 };
+const SHOP_EMOTES = { bfdance: 150, bflove: 150, bfchoccy: 150, bfhonest: 200, bfflop: 150 };
 const memoryEmotes = new Map();
 async function getEmotes(key) {
   let d = null;
