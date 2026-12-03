@@ -1802,18 +1802,44 @@ async function decidePartyRound(room) {
   let best = null;
   let winner = null;
   let tie = false;
-  for (const sid of room.slots) {
-    const r = room.reports[sid];
-    if (!r) continue;
-    const cmp = best ? compareReports(r, best, room.winBy) : 1;
-    if (cmp > 0) {
-      best = r;
-      winner = sid;
-      tie = false;
-    } else if (cmp === 0) tie = true;
+  // 4 players = 2v2: slots 0 + 2 (left side) vs 1 + 3 (right side). team score = both added, accuracy = average
+  const teams = room.slots.length === 4;
+  let winTeam = null;
+  if (teams) {
+    const teamRep = (t) => {
+      const rs = room.slots.filter((_, i) => i % 2 === t).map((sid) => room.reports[sid]).filter(Boolean);
+      if (!rs.length) return null;
+      const accs = rs.map((r) => r.acc).filter((a) => a != null);
+      return {
+        score: rs.reduce((a, r) => a + r.score, 0),
+        misses: rs.reduce((a, r) => a + r.misses, 0),
+        acc: accs.length ? accs.reduce((a, b) => a + b, 0) / accs.length : null,
+      };
+    };
+    const cmp = compareReports(teamRep(0), teamRep(1), room.winBy);
+    winTeam = cmp > 0 ? 0 : cmp < 0 ? 1 : null;
+    if (winTeam !== null) {
+      room.slots.forEach((sid, i) => {
+        if (i % 2 === winTeam) room.wins[sid]++;
+      });
+      winner = room.slots[winTeam];
+    }
+  } else {
+    for (const sid of room.slots) {
+      const r = room.reports[sid];
+      if (!r) continue;
+      const cmp = best ? compareReports(r, best, room.winBy) : 1;
+      if (cmp > 0) {
+        best = r;
+        winner = sid;
+        tie = false;
+      } else if (cmp === 0) tie = true;
+    }
+    if (tie) winner = null;
+    if (winner) room.wins[winner]++;
   }
-  if (tie) winner = null;
-  if (winner) room.wins[winner]++;
+  const teamOf = (sid) => room.slots.indexOf(sid) % 2;
+  const sameSide = (a, b) => (teams ? a !== null && b !== null && teamOf(a) === teamOf(b) : a === b);
   const roundNo = room.round++;
   const need = room.bestOf === 1 ? 1 : 2;
   let over = room.slots.some((sid) => room.wins[sid] >= need) || roundNo >= (room.bestOf === 1 ? 1 : 5);
@@ -1830,7 +1856,15 @@ async function decidePartyRound(room) {
       } else if (room.wins[sid] === bw) btie = true;
     }
     if (btie) seriesWinner = null;
-    if (seriesWinner && partyActive(room).length >= 2) rewardWin(seriesWinner);
+    if (teams) {
+      const w0 = room.wins[room.slots[0]], w1 = room.wins[room.slots[1]];
+      seriesWinner = w0 > w1 ? room.slots[0] : w1 > w0 ? room.slots[1] : null;
+    }
+    if (seriesWinner && partyActive(room).length >= 2) {
+      if (teams) {
+        for (const sid of partyActive(room)) if (sameSide(sid, seriesWinner)) rewardWin(sid);
+      } else rewardWin(seriesWinner);
+    }
   }
   const standings = room.slots.map((sid, i) => ({
     name: room.names[i],
@@ -1838,19 +1872,21 @@ async function decidePartyRound(room) {
     misses: room.reports[sid] ? room.reports[sid].misses : null,
     wins: room.wins[sid],
     left: room.gone.has(sid),
+    team: teams ? i % 2 : null,
   }));
   room.reports = {};
   for (const sid of partyActive(room)) {
-    const otherWins = Math.max(0, ...room.slots.filter((x) => x !== sid).map((x) => room.wins[x]));
+    const otherWins = Math.max(0, ...room.slots.filter((x) => !sameSide(x, sid)).map((x) => room.wins[x]));
     send(sessions.get(sid), {
       t: "round",
       party: true,
       round: roundNo,
-      won: winner === null ? null : winner === sid,
+      won: winner === null ? null : sameSide(winner, sid),
       me: room.wins[sid],
       them: otherWins,
       over,
-      seriesWon: over ? (seriesWinner === null ? null : seriesWinner === sid) : null,
+      seriesWon: over ? (seriesWinner === null ? null : sameSide(seriesWinner, sid)) : null,
+      teams,
       standings,
       ranked: false,
       bestOf: room.bestOf,
@@ -1859,7 +1895,8 @@ async function decidePartyRound(room) {
   const wins = {};
   room.slots.forEach((sid, i) => (wins[room.names[i]] = room.wins[sid]));
   for (const sid of room.spectators) {
-    send(sessions.get(sid), { t: "spec_round", round: roundNo, winner: winner ? room.names[room.slots.indexOf(winner)] : null, wins, over });
+    const wName = winner ? (teams ? (teamOf(winner) === 0 ? "LEFT TEAM" : "RIGHT TEAM") : room.names[room.slots.indexOf(winner)]) : null;
+    send(sessions.get(sid), { t: "spec_round", round: roundNo, winner: wName, wins, over });
   }
 }
 
@@ -2322,6 +2359,27 @@ async function handle(c, msg) {
       const host = findSessionByName(entry.name);
       if (host && host.hostCode === code) send(host, { t: "lobby_chat", ...m });
       for (const mem of lobbyMembers(code)) send(mem, { t: "lobby_chat", ...m });
+      break;
+    }
+    case "match_chat": {
+      // chat while waiting for the song: only the players of this match get it
+      const room = rooms.get(c.room);
+      if (!room) return;
+      const text = String(msg.text || "").replace(/[\r\n]+/g, " ").slice(0, 120).trim();
+      if (!text) return;
+      const mute = await getKV("mutes", c.name.toLowerCase());
+      if (mute && (!mute.until || Date.now() < mute.until)) return send(c, { t: "friend_msg", msg: "ur muted" + (mute.until ? " for " + timeLeft(mute.until) : "") });
+      const mto = await timeoutMsg(c);
+      if (mto) return send(c, { t: "friend_msg", msg: mto });
+      if (Date.now() - (c.lastM || 0) < 1000) return;
+      c.lastM = Date.now();
+      const m = { t: "match_chat", from: c.name, text: filterText(text) };
+      if (room.party) {
+        for (const sid of partyActive(room)) send(sessions.get(sid), m);
+      } else {
+        send(c, m);
+        send(opponentOf(c), m);
+      }
       break;
     }
     case "start_room": {
