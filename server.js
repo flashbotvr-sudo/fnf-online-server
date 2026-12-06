@@ -230,6 +230,7 @@ const FM_ITEMS = {
 };
 const FM_SWAP = { fm: 10, tokens: 100 }; // 10 FridayMoney -> 100 funk tokens (1 FM = 10)
 const FM_RENAME = 50;
+const CZ_PRICE = 50; // FridayMoney per customizer use
 const NAME_COLORS = ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "gold", "rainbow"];
 let titleCache = {}; // name -> bought title (shown like a badge, an owner badge wins)
 const memoryFMShop = new Map();
@@ -351,7 +352,7 @@ function frameOk(st, id, owned) {
 }
 
 // emotes: bought in the shop, nobody owns any for free (no equip, u just own them)
-const SHOP_EMOTES = { bfhey: 0, bfready: 0, bfcrouch: 10, bfdance: 150, bflove: 150, bfchoccy: 150, bfhonest: 200, bfflop: 150, bfexcuse: 200, bfthumbs: 150, bfbabe: 200, emsmh: 150, emgun: 200, empico: 150, emwave: 150, empicopeace: 150, emplush: 200, emgfplush: 200, embfplush2: 200, emscared: 150, emtank: 150, emchill: 150, emoops: 150, emblush: 150, emyay: 150, embreak: 25 };
+const SHOP_EMOTES = { bfhey: 0, bfready: 0, bfcrouch: 10, bfdance: 150, bflove: 150, bfchoccy: 150, bfhonest: 200, bfflop: 150, bfexcuse: 200, bfthumbs: 150, bfbabe: 200, emsmh: 150, emgun: 200, empico: 150, emwave: 150, empicopeace: 150, emplush: 200, emgfplush: 200, embfplush2: 200, emscared: 150, emtank: 150, emchill: 150, emoops: 150, emblush: 150, emyay: 150, embreak: 25, emoof: 75 };
 const FREE_EMOTES = ["bfhey", "bfready"]; // everyone has these
 const memoryEmotes = new Map();
 async function getEmotes(key) {
@@ -2826,6 +2827,17 @@ async function handle(c, msg) {
       await addTokens(key, FM_SWAP.tokens);
       console.log(`${key} swapped ${FM_SWAP.fm} FridayMoney for ${FM_SWAP.tokens} tokens`);
       return send(c, { t: "shop_msg", msg: "swapped! +" + FM_SWAP.tokens + " funk tokens" });
+    }
+    case "cz_access": {
+      // 50 FridayMoney = 1 go in the customizer (owners free)
+      const key = c.name.toLowerCase();
+      if (!canAdmin(c)) {
+        const have = await getFM(key);
+        if (have < CZ_PRICE) return send(c, { t: "cz_access", ok: false, msg: "u need " + (CZ_PRICE - have) + " more FridayMoney" });
+        await addFM(key, -CZ_PRICE);
+        console.log(`${key} paid ${CZ_PRICE} FridayMoney for the customizer`);
+      }
+      return send(c, { t: "cz_access", ok: true });
     }
     case "fm_rename": {
       const key = c.name.toLowerCase();
