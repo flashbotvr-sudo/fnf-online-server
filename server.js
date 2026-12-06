@@ -281,7 +281,7 @@ async function saveChars(key, d) {
 }
 
 // loading screens (same idea as characters, "default" is free)
-const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250, nunya: 200, bfcracks: 150, veritytung: 150, jadspop: 200, scroll: 150 };
+const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250, nunya: 200, bfcracks: 150, veritytung: 150, jadspop: 200, scroll: 150, bfload: 150, loadin: 100 };
 const memoryLoads = new Map();
 async function getLoads(key) {
   let d = null;
