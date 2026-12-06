@@ -136,6 +136,59 @@ async function onKofiPaid(d) {
   if (s) send(s, { t: "buy_done", msg: "thanks! +" + tokens + " FridayMoney" });
 }
 
+// ---------- PayPal (buy straight from the game, no typing ur name: the game puts it in the payment for u)
+// Render > Environment: PAYPAL_EMAIL = the email of ur PayPal account that gets the money.
+// PayPal tells this server about each payment ("IPN", turned on by the notify_url in the link) and
+// the server asks PayPal back if its real before giving anything. Render sets RENDER_EXTERNAL_URL by itself
+// (if ur not on Render, set PUBLIC_URL to the servers https address).
+const PAYPAL_EMAIL = (process.env.PAYPAL_EMAIL || "").trim().toLowerCase();
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
+const PAYPAL_CURRENCY = process.env.PAYPAL_CURRENCY || "USD";
+
+function paypalBase() {
+  if (!PAYPAL_EMAIL || !PUBLIC_URL) return "";
+  return "https://www.paypal.com/cgi-bin/webscr?cmd=_xclick&no_shipping=1&no_note=1&currency_code=" + encodeURIComponent(PAYPAL_CURRENCY) +
+    "&business=" + encodeURIComponent(PAYPAL_EMAIL) + "&notify_url=" + encodeURIComponent(PUBLIC_URL + "/paypal-ipn");
+}
+
+async function onPaypalIpn(raw) {
+  // 1. ask PayPal if this message is real
+  const check = await fetch("https://ipnpb.paypal.com/cgi-bin/webscr", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": "FNF-Online-Server" },
+    body: "cmd=_notify-validate&" + raw,
+  });
+  const verdict = (await check.text()).trim();
+  if (verdict !== "VERIFIED") return console.log("paypal: message not verified (" + verdict + ")");
+  const p = new URLSearchParams(raw);
+  // 2. only finished payments, to ur account, in ur currency
+  if (p.get("payment_status") !== "Completed") return;
+  if (String(p.get("receiver_email") || p.get("business") || "").toLowerCase() !== PAYPAL_EMAIL) return console.log("paypal: payment for someone else");
+  if (p.get("mc_currency") !== PAYPAL_CURRENCY) return console.log("paypal: wrong currency " + p.get("mc_currency"));
+  const txn = String(p.get("txn_id") || "");
+  const amount = Number(p.get("mc_gross")) || 0;
+  if (!txn || amount <= 0) return;
+  let first;
+  if (!DB_URL || !DB_TOKEN) {
+    first = !paidMemory.has("pp" + txn);
+    paidMemory.add("pp" + txn);
+  } else first = (await db(["SET", "paid:pp" + txn, "1", "NX"])) === "OK";
+  if (!first) return;
+  // 3. the account the game put in the payment
+  const name = String(p.get("custom") || "").toLowerCase().replace(/[^a-z0-9_\-]/g, "").slice(0, 16);
+  const acct = name ? await getAccount(name).catch(() => null) : null;
+  const fm = fmFor(amount);
+  if (!acct) {
+    unclaimed.push({ at: Date.now(), from: String(p.get("payer_email") || ""), msg: "paypal, account: " + name, amount, tokens: fm });
+    if (unclaimed.length > 50) unclaimed.shift();
+    return console.log("paypal payment " + txn + " (" + amount + "): no account " + name);
+  }
+  await addFM(name, fm);
+  console.log(name + " bought " + fm + " FridayMoney with paypal (" + amount + ")");
+  const s = findSessionByName(name);
+  if (s) send(s, { t: "buy_done", msg: "thanks! +" + fm + " FridayMoney" });
+}
+
 // FridayMoney: the money u buy with real money (ko-fi), or get in ranked (+1 win, -2 loss, can go negative)
 const memoryFM = new Map();
 async function getFM(key) {
@@ -207,7 +260,7 @@ async function fmShopState(key) {
 }
 
 // shop characters: id -> price in funk tokens (bf is free, everyone has it)
-const SHOP_CHARS = { bf: 0, pico: 100, dad: 150, spooky: 150, tankman: 200, mom: 250, monster: 300, senpai: 300, "bf-pixel": 250, "bf-christmas": 200, "bf-car": 150, "bf-dark": 200, "bf-holding-gf": 300, "pico-playable": 150, "pico-pixel": 250, "pico-christmas": 200, "pico-dark": 200, "pico-holding-nene": 300, "spooky-dark": 200, "mom-car": 250, "parents-christmas": 400, "monster-christmas": 350, "senpai-angry": 300, spirit: 400, "tankman-bloody": 250, "neo-bf": 400, "neo-bf-christmas": 300, "neo-bf-car": 250, "neo-bf-dark": 300, "evil-jads": 400, "evil-jads-christmas": 300, "evil-jads-dark": 300, "evil-jads-pixel": 300, darnell: 350 }; // gf was removed from the shop
+const SHOP_CHARS = { bf: 0, pico: 100, dad: 150, spooky: 150, tankman: 200, mom: 250, monster: 300, senpai: 300, "bf-pixel": 250, "bf-christmas": 200, "bf-car": 150, "bf-dark": 200, "bf-holding-gf": 300, "pico-playable": 150, "pico-pixel": 250, "pico-christmas": 200, "pico-dark": 200, "pico-holding-nene": 300, "spooky-dark": 200, "mom-car": 250, "parents-christmas": 400, "monster-christmas": 350, "senpai-angry": 300, spirit: 400, "neo-bf": 400, "neo-bf-christmas": 300, "neo-bf-car": 250, "neo-bf-dark": 300, "evil-jads": 400, "evil-jads-christmas": 300, "evil-jads-dark": 300, "evil-jads-pixel": 300, darnell: 350 }; // gf was removed from the shop
 const memoryChars = new Map();
 async function getChars(key) {
   let d = null;
@@ -227,7 +280,7 @@ async function saveChars(key, d) {
 }
 
 // loading screens (same idea as characters, "default" is free)
-const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250, nunya: 200, bfcracks: 150, veritytung: 150, jadspop: 200 };
+const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250, nunya: 200, bfcracks: 150, veritytung: 150, jadspop: 200, scroll: 150 };
 const memoryLoads = new Map();
 async function getLoads(key) {
   let d = null;
@@ -298,7 +351,8 @@ function frameOk(st, id, owned) {
 }
 
 // emotes: bought in the shop, nobody owns any for free (no equip, u just own them)
-const SHOP_EMOTES = { bfdance: 150, bflove: 150, bfchoccy: 150, bfhonest: 200, bfflop: 150 };
+const SHOP_EMOTES = { bfhey: 0, bfready: 0, bfcrouch: 10, bfdance: 150, bflove: 150, bfchoccy: 150, bfhonest: 200, bfflop: 150, bfexcuse: 200, bfthumbs: 150, bfbabe: 200, emsmh: 150, emgun: 200, empico: 150, emwave: 150, empicopeace: 150, emplush: 200, emgfplush: 200, embfplush2: 200, emscared: 150, emtank: 150, emchill: 150, emoops: 150, emblush: 150, emyay: 150, embreak: 25 };
+const FREE_EMOTES = ["bfhey", "bfready"]; // everyone has these
 const memoryEmotes = new Map();
 async function getEmotes(key) {
   let d = null;
@@ -307,7 +361,7 @@ async function getEmotes(key) {
     const v = await db(["GET", "emotes:" + key]).catch(() => null);
     try { d = v ? JSON.parse(v) : null; } catch { d = null; }
   }
-  const owned = [];
+  const owned = FREE_EMOTES.slice();
   if (d && Array.isArray(d.owned)) for (const id of d.owned) if (Object.prototype.hasOwnProperty.call(SHOP_EMOTES, id) && !owned.includes(id)) owned.push(id);
   return { owned, eq: "" };
 }
@@ -486,7 +540,14 @@ async function banMessage(key) {
     m += info.until ? " for " + timeLeft(info.until) : " forever";
     if (info.reason) m += ": " + info.reason;
   }
+  const ap = await getKV("appeals", key);
+  if (ap && ap.state === "pending") m += "\n(ur appeal was sent, wait for an answer)";
+  else if (ap && ap.state === "denied") m += "\n(ur appeal was denied" + (ap.note ? ": " + ap.note : "") + ")";
   return m;
+}
+async function appealState(key) {
+  const ap = await getKV("appeals", key);
+  return ap ? ap.state : "";
 }
 
 // badges like VIP / TESTER (cached in memory, theres not many)
@@ -1016,6 +1077,40 @@ function tellOwners(text) {
   for (const s of sessions.values()) if (isOwnerName(s.name)) send(s, { t: "admin_done", msg: text });
 }
 
+// ---------- anti cheat punishments: 1 hour, 1 day, 3 days, 7 days timeout, 5th time = banned
+const CHEAT_TIMEOUTS = [60, 24 * 60, 3 * 24 * 60, 7 * 24 * 60]; // minutes: 1 hour, 1 day, 3 days, 7 days, then the 5th time = banned
+async function autoPunish(name, why) {
+  const key = String(name || "").toLowerCase();
+  if (!key || isOwnerName(key)) return;
+  const st = (await getKV("strikes", key)) || { n: 0 };
+  st.n = (st.n || 0) + 1;
+  st.last = Date.now();
+  st.why = why;
+  await setKV("strikes", key, st);
+  const s = findSessionByName(key);
+  if (st.n > CHEAT_TIMEOUTS.length) {
+    const reason = "banned by the anti cheat for cheating (" + why + ")";
+    await setBanned(key, true);
+    await setKV("baninfo", key, { until: 0, reason, by: "ANTI CHEAT", at: Date.now() });
+    if (s) kickSession(s, "u got banned forever: " + reason);
+    tellOwners("ANTI CHEAT banned " + displayName(key) + " (strike " + st.n + ": " + why + ")");
+    console.log("anti cheat banned " + key);
+    return;
+  }
+  const mins = CHEAT_TIMEOUTS[st.n - 1];
+  const until = Date.now() + mins * 60000;
+  const reason = "anti cheat: cheating (" + why + "). strike " + st.n + "/" + (CHEAT_TIMEOUTS.length + 1) + ", next one = " + (st.n + 1 > CHEAT_TIMEOUTS.length ? "BAN" : "longer timeout");
+  await setKV("timeouts", key, { until, reason, by: "ANTI CHEAT" });
+  if (s) {
+    const wasInRoom = !!s.room;
+    leaveQueue(s);
+    leaveRoom(s);
+    closeHostedRoom(s);
+    send(s, { t: "timed_out", msg: "ur timed out for " + timeLeft(until) + " (" + reason + ")", wasInRoom });
+  }
+  tellOwners("ANTI CHEAT timed out " + displayName(key) + " for " + timeLeft(until) + " (strike " + st.n + ": " + why + ")");
+}
+
 // cheat check: too many 100% songs in a row = the owner gets told
 async function checkCheat(c, acc) {
   const st = await getStats(c.name);
@@ -1033,6 +1128,7 @@ async function checkCheat(c, acc) {
     await addReport({ from: "CHEAT ALERT", name: c.name, reason: "got 100% in " + perfect + " of their last " + list.length + " songs", at: Date.now() });
     tellOwners("CHEAT ALERT: " + c.name + " got 100% in " + perfect + " of " + list.length + " songs");
     console.log("cheat alert: " + c.name);
+    await autoPunish(c.name, "100% in " + perfect + " of " + list.length + " songs");
   }
 }
 const cheatAlerted = new Map();
@@ -2419,15 +2515,18 @@ async function handle(c, msg) {
       if (msg.t === "admin_unban") {
         await setBanned(name, false);
         await setKV("baninfo", name.toLowerCase(), null);
+        await setKV("strikes", name.toLowerCase(), null);
+        await setKV("appeals", name.toLowerCase(), null);
         console.log(`owner ${c.name} unbanned ${name}`);
         return send(c, { t: "admin_done", msg: name + " unbanned" });
       }
       let banText = "u got banned by the owner";
       if (msg.t === "admin_ban") {
+        const reason = String(msg.reason || "").replace(/[\r\n]+/g, " ").trim().slice(0, 80);
+        if (!reason) return send(c, { t: "admin_done", msg: "u need a reason to ban someone" });
         await setBanned(name, true);
         const mins = Math.max(0, Number(msg.mins) || 0);
-        const reason = String(msg.reason || "").slice(0, 80);
-        await setKV("baninfo", name.toLowerCase(), { until: mins ? Date.now() + mins * 60000 : 0, reason });
+        await setKV("baninfo", name.toLowerCase(), { until: mins ? Date.now() + mins * 60000 : 0, reason, by: c.name, at: Date.now() });
         banText = "u got banned " + (mins ? "for " + timeLeft(Date.now() + mins * 60000) : "forever") + (reason ? ": " + reason : "");
       }
       for (const s of sessions.values()) {
@@ -2528,6 +2627,37 @@ async function handle(c, msg) {
       send(c, { t: "admin_reports", list: await getReports() });
       break;
     }
+    case "admin_appeals": {
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
+      const all = await getAllKV("appeals");
+      const list = [];
+      for (const k of Object.keys(all || {})) {
+        const ap = all[k];
+        if (ap && ap.state === "pending") list.push(Object.assign({ key: k, ban: await getKV("baninfo", k) }, ap));
+      }
+      list.sort((a, b) => b.at - a.at);
+      send(c, { t: "admin_appeals", list });
+      break;
+    }
+    case "admin_appeal_do": {
+      if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
+      const key = String(msg.name || "").toLowerCase();
+      const ap = await getKV("appeals", key);
+      if (!ap) return send(c, { t: "admin_done", msg: "that appeal is gone" });
+      if (msg.accept === true) {
+        await setBanned(key, false);
+        await setKV("baninfo", key, null);
+        await setKV("strikes", key, null);
+        await setKV("appeals", key, null);
+        send(c, { t: "admin_done", msg: "accepted, " + displayName(key) + " is unbanned" });
+      } else {
+        ap.state = "denied";
+        ap.note = String(msg.note || "").replace(/[\r\n]+/g, " ").slice(0, 80);
+        await setKV("appeals", key, ap);
+        send(c, { t: "admin_done", msg: "denied the appeal of " + displayName(key) });
+      }
+      break;
+    }
     case "admin_clear_report": {
       if (!canAdmin(c)) return send(c, { t: "error", msg: "not allowed" });
       let list = await getReports();
@@ -2593,7 +2723,8 @@ async function handle(c, msg) {
         break;
       }
       const mins = Math.max(1, Number(msg.mins) || 10);
-      const reason = String(msg.reason || "").slice(0, 80);
+      const reason = String(msg.reason || "").replace(/[\r\n]+/g, " ").trim().slice(0, 80);
+      if (!reason) return send(c, { t: "admin_done", msg: "u need a reason to time someone out" });
       const until = Date.now() + mins * 60000;
       await setKV("timeouts", key, { until, reason });
       // get them out of whatever they were doing (they stay logged in)
@@ -2715,7 +2846,14 @@ async function handle(c, msg) {
       break;
     }
     case "token_packs":
-      return send(c, { t: "token_packs", ready: !!(KOFI_TOKEN && KOFI_URL), url: KOFI_URL, rate: FM_PER_DOLLAR, bonus: FM_BONUS });
+      return send(c, {
+        t: "token_packs",
+        ready: !!(KOFI_TOKEN && KOFI_URL) || !!paypalBase(),
+        url: KOFI_TOKEN && KOFI_URL ? KOFI_URL : "",
+        paypal: paypalBase(),
+        rate: FM_PER_DOLLAR,
+        bonus: FM_BONUS,
+      });
     case "shop_equip": {
       const key = c.name.toLowerCase();
       const id = String(msg.id || "");
@@ -2989,6 +3127,7 @@ async function handle(c, msg) {
       const what = String(msg.what || "").replace(/[\r\n]+/g, " ").slice(0, 120);
       await addReport({ from: "CHEAT ALERT", name: c.name, reason: "botplay found: " + what, at: Date.now() });
       tellOwners("CHEAT ALERT: " + c.name + " has botplay (" + what + ")");
+      await autoPunish(c.name, "botplay: " + what);
       break;
     }
     // ---------- profile
@@ -3283,7 +3422,7 @@ async function onPoll(body) {
     if (hello.protocol !== PROTOCOL) return { msgs: [{ t: "error", msg: "ur mod is outdated! get the new version from GameBanana" }] };
     const realName = await checkToken(hello.name, hello.token);
     if (!realName) return { msgs: [{ t: "error", code: "auth", msg: "log in again" }] };
-    if (await isBanned(realName)) return { msgs: [{ t: "error", code: "banned", msg: await banMessage(realName.toLowerCase()) }] };
+    if (await isBanned(realName)) return { msgs: [{ t: "error", code: "banned", msg: await banMessage(realName.toLowerCase()), appeal: await appealState(realName.toLowerCase()) }] };
     // same account logging in twice: kick the old one
     for (const old of [...sessions.values()])
       if (old.name.toLowerCase() === realName.toLowerCase()) {
@@ -3434,6 +3573,53 @@ const server = http.createServer((req, res) => {
       }
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify(result));
+    });
+    return;
+  }
+
+  // ---------- appeals: a banned player asks to be unbanned (logged in with their saved login on that device)
+  if (req.method === "POST" && req.url.startsWith("/appeal")) {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 5000) req.destroy();
+    });
+    req.on("end", async () => {
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      try {
+        const b = JSON.parse(raw || "{}");
+        const realName = await checkToken(String(b.name || ""), String(b.token || ""));
+        if (!realName) return res.end(JSON.stringify({ ok: false, msg: "log in again first" }));
+        const key = realName.toLowerCase();
+        if (!(await isBanned(key))) return res.end(JSON.stringify({ ok: false, msg: "ur not banned" }));
+        const old = await getKV("appeals", key);
+        if (old && old.state === "pending") return res.end(JSON.stringify({ ok: false, msg: "u already sent an appeal, wait for an answer" }));
+        if (old && old.state === "denied" && Date.now() - (old.at || 0) < 3 * 24 * 3600000) return res.end(JSON.stringify({ ok: false, msg: "ur appeal was denied, u can try again in a few days" }));
+        const text = String(b.text || "").replace(/[\r\n]+/g, " ").trim().slice(0, 300);
+        if (text.length < 5) return res.end(JSON.stringify({ ok: false, msg: "write a bit more" }));
+        await setKV("appeals", key, { name: realName, text: filterText(text), at: Date.now(), state: "pending" });
+        tellOwners("new ban appeal from " + realName);
+        res.end(JSON.stringify({ ok: true, msg: "appeal sent! the owner will look at it" }));
+      } catch (e) {
+        res.end(JSON.stringify({ ok: false, msg: "something went wrong" }));
+      }
+    });
+    return;
+  }
+
+  // ---------- PayPal IPN: PayPal calls this when someone pays with the link from the game
+  if (req.method === "POST" && req.url.startsWith("/paypal-ipn")) {
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 100000) req.destroy();
+    });
+    req.on("end", () => {
+      res.writeHead(200); // paypal wants an empty 200 right away
+      res.end();
+      if (PAYPAL_EMAIL) onPaypalIpn(raw).catch((e) => console.log("paypal ipn error:", e.message));
     });
     return;
   }
