@@ -17,6 +17,8 @@ const { pipeline } = require("stream/promises");
 
 const PORT = Number(process.env.PORT || 7777);
 const PROTOCOL = 26;
+// the map: the game sends this when joining it, has to match exactly (change both when the map changes)
+const MAP_VERSION = 4;
 const SESSION_TIMEOUT_MS = 90000; // no poll for this long = player is gone (long so installing a big mod doesnt kick u)
 const SONGS = ["bopeebo", "fresh", "dadbattle"]; // songs matches can pick, change whenever
 
@@ -352,7 +354,7 @@ function frameOk(st, id, owned) {
 }
 
 // emotes: bought in the shop, nobody owns any for free (no equip, u just own them)
-const SHOP_EMOTES = { bfhey: 0, bfready: 0, bfcrouch: 10, bfdance: 150, bflove: 150, bfchoccy: 150, bfhonest: 200, bfflop: 150, bfexcuse: 200, bfthumbs: 150, bfbabe: 200, emsmh: 150, emgun: 200, empico: 150, emwave: 150, empicopeace: 150, emplush: 200, emgfplush: 200, embfplush2: 200, emscared: 150, emtank: 150, emchill: 150, emoops: 150, emblush: 150, emyay: 150, embreak: 25, emoof: 75 };
+const SHOP_EMOTES = { bfhey: 0, bfready: 0, bfcrouch: 10, bfdance: 150, bflove: 150, bfchoccy: 150, bfhonest: 200, bfflop: 150, bfexcuse: 200, bfthumbs: 150, bfbabe: 200, emsmh: 150, emgun: 200, empico: 150, emwave: 150, empicopeace: 150, emplush: 200, emgfplush: 200, embfplush2: 200, emscared: 150, emtank: 150, emchill: 150, emoops: 150, emblush: 150, emyay: 150, embreak: 25, emoof: 75, em3ddance: 100, emmicbop: 75 };
 const FREE_EMOTES = ["bfhey", "bfready"]; // everyone has these
 const memoryEmotes = new Map();
 async function getEmotes(key) {
@@ -588,6 +590,18 @@ function hasBlockedWord(t) {
 }
 
 // ---------- timeouts: cant play or chat for a while (still logged in)
+// banned or timed out = no map
+async function mapBlockMsg(c) {
+  if (!c || isOwnerName(c.name)) return null;
+  if (await isBanned(c.name)) return await banMessage(c.name.toLowerCase());
+  return await timeoutMsg(c);
+}
+async function muteMsg(c) {
+  if (!c || isOwnerName(c.name)) return null;
+  const mute = await getKV("mutes", c.name.toLowerCase());
+  if (mute && (!mute.until || Date.now() < mute.until)) return "ur muted" + (mute.until ? " for " + timeLeft(mute.until) : "");
+  return null;
+}
 async function timeoutMsg(c) {
   if (!c || isOwnerName(c.name)) return null;
   const to = await getKV("timeouts", c.name.toLowerCase());
@@ -2857,12 +2871,16 @@ async function handle(c, msg) {
       for (const s2 of [...sessions.values()]) if (s2.name.toLowerCase() === key) kickSession(s2, "ur name is now " + newName + "! log in with it (same password)");
       break;
     }
+    case "donate_info":
+      // just a link to the owners donate page (Render: DONATE_URL, or the old KOFI_URL). donating gives nothing in game
+      send(c, { t: "donate_info", url: process.env.DONATE_URL || KOFI_URL || "" });
+      break;
     case "token_packs":
       return send(c, {
         t: "token_packs",
-        ready: !!(KOFI_TOKEN && KOFI_URL) || !!paypalBase(),
-        url: KOFI_TOKEN && KOFI_URL ? KOFI_URL : "",
-        paypal: paypalBase(),
+        ready: false, // FridayMoney cant be bought anymore
+        url: "",
+        paypal: "",
         rate: FM_PER_DOLLAR,
         bonus: FM_BONUS,
       });
@@ -3187,6 +3205,94 @@ async function handle(c, msg) {
       c.endAfter = true;
       break;
     }
+    // ---------- map (everyone walking around in the void)
+    case "map_join": {
+      if (msg.mv !== MAP_VERSION) return send(c, { t: "map_err", mapv: MAP_VERSION });
+      const blockMap = await mapBlockMsg(c);
+      if (blockMap) return send(c, { t: "map_err", mapv: MAP_VERSION, msg: blockMap });
+      c.mapChkAt = Date.now();
+      const wasIn = !!c.inMap;
+      c.inMap = true;
+      c.mapSize = 1;
+      c.mapSkin = ["super", "bside"].includes(msg.skin) ? msg.skin : "bf";
+      c.mapX = clampMap(msg.x, MAP_W);
+      c.mapY = clampMap(msg.y, MAP_H);
+      c.mapD = "down";
+      c.mapM = 0;
+      const list = [];
+      for (const s of sessions.values()) if (s !== c && s.inMap) list.push(mapInfo(s));
+      send(c, { t: "map_list", players: list });
+      if (!wasIn) for (const s of sessions.values()) if (s !== c && s.inMap) send(s, { t: "map_join", p: mapInfo(c) });
+      break;
+    }
+    case "map_pos": {
+      if (!c.inMap) return;
+      // got banned / timed out while in the map: out (checked every 10 sec)
+      if (Date.now() - (c.mapChkAt || 0) > 10000) {
+        c.mapChkAt = Date.now();
+        const blockMap = await mapBlockMsg(c);
+        if (blockMap) {
+          mapLeave(c);
+          return send(c, { t: "map_err", mapv: MAP_VERSION, msg: blockMap });
+        }
+      }
+      c.mapX = clampMap(msg.x, MAP_W);
+      c.mapY = clampMap(msg.y, MAP_H);
+      c.mapD = ["down", "left", "right", "up"].includes(msg.d) ? msg.d : "down";
+      c.mapM = msg.m === 1 ? 1 : 0;
+      const p = mapInfo(c);
+      for (const s of sessions.values()) if (s !== c && s.inMap) send(s, Object.assign({ t: "map_pos" }, p));
+      break;
+    }
+    case "map_leave":
+      mapLeave(c);
+      break;
+    case "map_chat": {
+      // the maps own chat: everyone in the map gets it (shows over ur head)
+      if (!c.inMap) return;
+      const text = String(msg.text || "").replace(/[\r\n]+/g, " ").slice(0, 120).trim();
+      if (!text) return;
+      const mute = await getKV("mutes", c.name.toLowerCase());
+      if (mute && (!mute.until || Date.now() < mute.until)) return send(c, { t: "friend_msg", msg: "ur muted" + (mute.until ? " for " + timeLeft(mute.until) : "") });
+      const mto = await timeoutMsg(c);
+      if (mto) return send(c, { t: "friend_msg", msg: mto });
+      if (Date.now() - (c.lastMapChat || 0) < 1000) return;
+      c.lastMapChat = Date.now();
+      const m = { t: "map_chat", from: c.name, text: filterText(text) };
+      for (const s of sessions.values()) if (s.inMap) send(s, m);
+      break;
+    }
+    case "map_size": {
+      // only the main owner account can resize itself in the map
+      if (!c.inMap || !isRootOwner(c.name)) return;
+      const sz = Number(msg.sz);
+      if (!isFinite(sz)) return;
+      c.mapSize = Math.max(0.25, Math.min(4, Math.round(sz * 100) / 100));
+      for (const s of sessions.values()) if (s !== c && s.inMap) send(s, { t: "map_size", name: c.name, sz: c.mapSize });
+      break;
+    }
+    case "map_emote":
+    case "map_sticker": {
+      // emote / sticker in the map: show it to everyone else in the map
+      if (!c.inMap) return;
+      if (msg.t === "map_sticker") {
+        const mm = await muteMsg(c);
+        if (mm) return send(c, { t: "friend_msg", msg: mm });
+      }
+      const now = Date.now();
+      if (c.mapFxAt && now - c.mapFxAt < 1200) return; // no spamming
+      c.mapFxAt = now;
+      const out = { t: msg.t, name: c.name };
+      if (msg.t === "map_emote") {
+        if (typeof msg.id !== "string" || msg.id.length > 40) return;
+        out.id = msg.id;
+      } else {
+        if (typeof msg.s !== "string" || msg.s.length > 60000) return;
+        out.s = msg.s;
+      }
+      for (const s of sessions.values()) if (s !== c && s.inMap) send(s, out);
+      break;
+    }
     // ---------- global chat
     case "gchat_join": {
       const lang = chatLang(msg.lang);
@@ -3410,8 +3516,24 @@ async function getSeen(key) {
   }
 }
 
+const MAP_W = 10780; // map picture pixels x10 (1078 x 741)
+const MAP_H = 7410;
+function clampMap(v, max) {
+  const n = Math.round(Number(v) || 0);
+  return Math.max(0, Math.min(max, n));
+}
+function mapInfo(s) {
+  return { name: s.name, x: s.mapX || 0, y: s.mapY || 0, d: s.mapD || "down", m: s.mapM || 0, skin: s.mapSkin || "bf", sz: s.mapSize || 1 };
+}
+function mapLeave(c) {
+  if (!c.inMap) return;
+  c.inMap = false;
+  for (const s of sessions.values()) if (s !== c && s.inMap) send(s, { t: "map_leave", name: c.name });
+}
+
 function removeSession(c) {
   if (!sessions.has(c.sid)) return;
+  mapLeave(c);
   markSeen(c.name);
   for (const r of rooms.values()) r.spectators.delete(c.sid);
   leaveQueue(c);
@@ -3451,7 +3573,7 @@ async function onPoll(body) {
       const td = todayStats();
       if (n > td.peak) td.peak = n;
     }
-    send(c, { t: "welcome", name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()), notes: await getNotes(c.name.toLowerCase()), frames: Object.assign(await getFrames(c.name.toLowerCase()), { rating: Math.round((await getStats(c.name)).rating) }), fm: await getFM(c.name.toLowerCase()) });
+    send(c, { t: "welcome", mapv: MAP_VERSION, name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()), notes: await getNotes(c.name.toLowerCase()), frames: Object.assign(await getFrames(c.name.toLowerCase()), { rating: Math.round((await getStats(c.name)).rating) }), fm: await getFM(c.name.toLowerCase()) });
     if (lastAnnounce && Date.now() - lastAnnounce.at < 10 * 60000) send(c, { t: "announce", msg: lastAnnounce.msg, id: lastAnnounce.id });
   }
 
@@ -3459,6 +3581,7 @@ async function onPoll(body) {
   if (c.kickMsg) {
     // kicked/banned: tell them once, then they're gone
     const msg = c.kickMsg;
+    mapLeave(c);
     sessions.delete(c.sid);
     return { msgs: [{ t: "kicked", msg }] };
   }
@@ -3467,6 +3590,7 @@ async function onPoll(body) {
 
   if (c.endAfter) {
     // changed their name: give them the reply, then they reconnect as the new name
+    mapLeave(c);
     sessions.delete(c.sid);
     return { msgs: c.inbox.splice(0), now: Date.now() };
   }
@@ -3505,6 +3629,11 @@ const server = http.createServer((req, res) => {
   }
 
   // ---------- custom profile pictures: upload yours, download anyones
+  // removed for GameBanana: no buying with real money, no sending / downloading mods between players
+  if (["/paypal-ipn", "/kofi-webhook", "/modup", "/modchunk", "/modprep", "/modstatus", "/modfile", "/sc"].some((p) => req.url === p || req.url.startsWith(p + "?") || req.url.startsWith(p + "/"))) {
+    res.writeHead(410, { "Content-Type": "text/plain" });
+    return res.end("removed");
+  }
   if (req.method === "POST" && req.url.startsWith("/pfp")) {
     let data = "";
     req.on("data", (chunk) => {
