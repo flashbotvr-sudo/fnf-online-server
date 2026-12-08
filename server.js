@@ -18,7 +18,7 @@ const { pipeline } = require("stream/promises");
 const PORT = Number(process.env.PORT || 7777);
 const PROTOCOL = 26;
 // the map: the game sends this when joining it, has to match exactly (change both when the map changes)
-const MAP_VERSION = 4;
+const MAP_VERSION = 8;
 const SESSION_TIMEOUT_MS = 90000; // no poll for this long = player is gone (long so installing a big mod doesnt kick u)
 const SONGS = ["bopeebo", "fresh", "dadbattle"]; // songs matches can pick, change whenever
 
@@ -283,7 +283,7 @@ async function saveChars(key, d) {
 }
 
 // loading screens (same idea as characters, "default" is free)
-const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250, nunya: 200, bfcracks: 150, veritytung: 150, jadspop: 200, scroll: 150, bfload: 150, loadin: 100 };
+const SHOP_LOADS = { default: 0, buddies: 100, crew: 150, vonline: 200, evil: 250, nunya: 200, bfcracks: 150, veritytung: 150, jadspop: 200, scroll: 150, bfload: 150, loadin: 100, bfgf: 150 };
 const memoryLoads = new Map();
 async function getLoads(key) {
   let d = null;
@@ -320,6 +320,26 @@ async function getNotes(key) {
 async function saveNotes(key, d) {
   if (!DB_URL || !DB_TOKEN) memoryNotes.set(key, d);
   else await db(["SET", "notes:" + key, JSON.stringify(d)]).catch(() => {});
+}
+
+// pets (follow u in the map). "none" = no pet, free
+const SHOP_PETS = { none: 0, dog: 50, brainslug: 50, bedcrab: 50 }; // pets cost FridayMoney (not funk tokens)
+const memoryPets = new Map();
+async function getPets(key) {
+  let d = null;
+  if (!DB_URL || !DB_TOKEN) d = memoryPets.get(key) || null;
+  else {
+    const v = await db(["GET", "pets:" + key]).catch(() => null);
+    try { d = v ? JSON.parse(v) : null; } catch { d = null; }
+  }
+  const owned = ["none"];
+  if (d && Array.isArray(d.owned)) for (const id of d.owned) if (SHOP_PETS[id] !== undefined && !owned.includes(id)) owned.push(id);
+  const eq = d && owned.includes(d.eq) ? d.eq : "none";
+  return { owned, eq };
+}
+async function savePets(key, d) {
+  if (!DB_URL || !DB_TOKEN) memoryPets.set(key, d);
+  else await db(["SET", "pets:" + key, JSON.stringify(d)]).catch(() => {});
 }
 
 // profile picture frames. shop ones are bought, rank ones u get by having that rank (rating >= the number)
@@ -1045,6 +1065,7 @@ async function renameAccount(oldKey, newName) {
   }
   // the newer stuff: arrows, frames, FridayMoney + its shop, title
   await saveNotes(newKey, await getNotes(oldKey));
+  await savePets(newKey, await getPets(oldKey));
   const fr = await getFrames(oldKey);
   await saveFrames(newKey, fr);
   const fm = await getFM(oldKey);
@@ -2769,11 +2790,11 @@ async function handle(c, msg) {
       const key = c.name.toLowerCase();
       const id = String(msg.id || "");
       if (msg.kind === "frame" && RANK_FRAMES[String(msg.id || "")] !== undefined) return send(c, { t: "shop_msg", msg: "u cant buy that one, reach the rank to get it" });
-      const kind = msg.kind === "load" ? "load" : msg.kind === "emote" ? "emote" : msg.kind === "note" ? "note" : msg.kind === "frame" ? "frame" : "char";
-      const table = kind === "load" ? SHOP_LOADS : kind === "emote" ? SHOP_EMOTES : kind === "note" ? SHOP_NOTES : kind === "frame" ? SHOP_FRAMES : SHOP_CHARS;
-      const getK = kind === "load" ? getLoads : kind === "emote" ? getEmotes : kind === "note" ? getNotes : kind === "frame" ? getFrames : getChars;
-      const saveK = kind === "load" ? saveLoads : kind === "emote" ? saveEmotes : kind === "note" ? saveNotes : kind === "frame" ? saveFrames : saveChars;
-      const reply = kind === "load" ? "loads" : kind === "emote" ? "emotes" : kind === "note" ? "notes" : kind === "frame" ? "frames" : "chars";
+      const kind = msg.kind === "load" ? "load" : msg.kind === "emote" ? "emote" : msg.kind === "note" ? "note" : msg.kind === "pet" ? "pet" : msg.kind === "frame" ? "frame" : "char";
+      const table = kind === "load" ? SHOP_LOADS : kind === "emote" ? SHOP_EMOTES : kind === "note" ? SHOP_NOTES : kind === "pet" ? SHOP_PETS : kind === "frame" ? SHOP_FRAMES : SHOP_CHARS;
+      const getK = kind === "load" ? getLoads : kind === "emote" ? getEmotes : kind === "note" ? getNotes : kind === "pet" ? getPets : kind === "frame" ? getFrames : getChars;
+      const saveK = kind === "load" ? saveLoads : kind === "emote" ? saveEmotes : kind === "note" ? saveNotes : kind === "pet" ? savePets : kind === "frame" ? saveFrames : saveChars;
+      const reply = kind === "load" ? "loads" : kind === "emote" ? "emotes" : kind === "note" ? "notes" : kind === "pet" ? "pets" : kind === "frame" ? "frames" : "chars";
       if (!Object.prototype.hasOwnProperty.call(table, id)) return send(c, { t: "shop_msg", msg: "that doesnt exist" });
       const price = table[id];
       if (c.buying) return;
@@ -2784,12 +2805,14 @@ async function handle(c, msg) {
           send(c, { t: reply, owned: ch.owned, eq: ch.eq });
           return send(c, { t: "shop_msg", msg: "u already have that one" });
         }
-        const have = await getTokens(key);
-        if (have < price) return send(c, { t: "shop_msg", msg: "u need " + (price - have) + " more funk tokens" });
-        await addTokens(key, -price);
+        const useFM = kind === "pet";
+        const have = useFM ? await getFM(key) : await getTokens(key);
+        if (have < price) return send(c, { t: "shop_msg", msg: "u need " + (price - have) + (useFM ? " more FridayMoney" : " more funk tokens") });
+        if (useFM) await addFM(key, -price);
+        else await addTokens(key, -price);
         ch.owned.push(id);
         await saveK(key, ch);
-        console.log(`${key} bought ${id} for ${price} tokens`);
+        console.log(`${key} bought ${id} for ${price} ${useFM ? "FridayMoney" : "tokens"}`);
         send(c, { t: reply, owned: ch.owned, eq: ch.eq });
         send(c, { t: "shop_msg", ok: true, msg: kind === "emote" ? "bought it! use it in a match with the emote button" : "bought it! tap EQUIP to use it" });
       } finally {
@@ -2896,13 +2919,19 @@ async function handle(c, msg) {
         delete pfpCache[key];
         return send(c, { t: "frames", owned: fr.owned, eq: id, rating: Math.round(st.rating) });
       }
-      const kind = msg.kind === "load" ? "load" : msg.kind === "note" ? "note" : "char";
-      const reply = kind === "load" ? "loads" : kind === "note" ? "notes" : "chars";
-      const ch = kind === "load" ? await getLoads(key) : kind === "note" ? await getNotes(key) : await getChars(key);
+      const kind = msg.kind === "load" ? "load" : msg.kind === "note" ? "note" : msg.kind === "pet" ? "pet" : "char";
+      const reply = kind === "load" ? "loads" : kind === "note" ? "notes" : kind === "pet" ? "pets" : "chars";
+      const ch = kind === "load" ? await getLoads(key) : kind === "note" ? await getNotes(key) : kind === "pet" ? await getPets(key) : await getChars(key);
       if (!ch.owned.includes(id)) return send(c, { t: reply, owned: ch.owned, eq: ch.eq });
       ch.eq = id;
       if (kind === "load") await saveLoads(key, ch);
       else if (kind === "note") await saveNotes(key, ch);
+      else if (kind === "pet") {
+        await savePets(key, ch);
+        // everyone in the map sees the new pet
+        c.mapPet = id;
+        if (c.inMap) for (const s2 of sessions.values()) if (s2 !== c && s2.inMap) send(s2, { t: "map_pet", name: c.name, pet: id });
+      }
       else await saveChars(key, ch);
       send(c, { t: reply, owned: ch.owned, eq: ch.eq });
       break;
@@ -3211,6 +3240,7 @@ async function handle(c, msg) {
       const blockMap = await mapBlockMsg(c);
       if (blockMap) return send(c, { t: "map_err", mapv: MAP_VERSION, msg: blockMap });
       c.mapChkAt = Date.now();
+      c.mapPet = (await getPets(c.name.toLowerCase())).eq; // their pet follows them in the map
       const wasIn = !!c.inMap;
       c.inMap = true;
       c.mapSize = 1;
@@ -3223,6 +3253,62 @@ async function handle(c, msg) {
       for (const s of sessions.values()) if (s !== c && s.inMap) list.push(mapInfo(s));
       send(c, { t: "map_list", players: list });
       if (!wasIn) for (const s of sessions.values()) if (s !== c && s.inMap) send(s, { t: "map_join", p: mapInfo(c) });
+      send(c, { t: "map_arcade", list: arcadeList() });
+      break;
+    }
+    case "map_interact": {
+      // the arcade machines: first one waits, the next one plays with them, everyone else can watch
+      if (!c.inMap || c.room) return;
+      const id = String(msg.m || "");
+      const spot = ARCADES[id];
+      if (!spot) return;
+      arcadeList(); // forget stale waits / finished matches
+      if (arcadeRoom[id]) {
+        const room = rooms.get(arcadeRoom[id]);
+        const A = room ? sessions.get(room.a) : null;
+        if (A) return send(c, { t: "arcade_spec", name: A.name });
+      }
+      if (arcadeWait[id] === c.sid) {
+        arcadeWait[id] = null;
+        send(c, { t: "arcade_wait", on: false });
+        arcadeBroadcast();
+        return;
+      }
+      if (arcadeWait[id]) {
+        const w = sessions.get(arcadeWait[id]);
+        arcadeWait[id] = null;
+        if (w && w !== c && w.inMap && !w.room) {
+          // both stand at the machine, looking at it
+          const at = [[w, spot.x - 16], [c, spot.x + 16]];
+          for (const [p, x] of at) {
+            p.mapX = x * 10;
+            p.mapY = spot.y * 10;
+            p.mapD = "up";
+            p.mapM = 0;
+            p.mapTs = 0;
+            const info = Object.assign({ t: "map_pos" }, mapInfo(p));
+            for (const s2 of sessions.values()) if (s2 !== p && s2.inMap) send(s2, info);
+            send(p, { t: "arcade_match", m: id, x, y: spot.y });
+          }
+          for (const k of Object.keys(arcadeWait)) if (arcadeWait[k] === c.sid) arcadeWait[k] = null;
+          leaveQueue(w);
+          leaveQueue(c);
+          closeHostedRoom(w);
+          closeHostedRoom(c);
+          for (const r of rooms.values()) {
+            r.spectators.delete(w.sid);
+            r.spectators.delete(c.sid);
+          }
+          makeMatch(w, c, true, { bestOf: 1 });
+          arcadeRoom[id] = c.room || null;
+          arcadeBroadcast();
+          return;
+        }
+      }
+      for (const k of Object.keys(arcadeWait)) if (arcadeWait[k] === c.sid) arcadeWait[k] = null;
+      arcadeWait[id] = c.sid;
+      send(c, { t: "arcade_wait", on: true });
+      arcadeBroadcast();
       break;
     }
     case "map_pos": {
@@ -3240,6 +3326,7 @@ async function handle(c, msg) {
       c.mapY = clampMap(msg.y, MAP_H);
       c.mapD = ["down", "left", "right", "up"].includes(msg.d) ? msg.d : "down";
       c.mapM = msg.m === 1 ? 1 : 0;
+      c.mapTs = Number.isFinite(msg.ts) ? Math.floor(msg.ts) : 0; // their game clock: others replay the moves smoothly
       const p = mapInfo(c);
       for (const s of sessions.values()) if (s !== c && s.inMap) send(s, Object.assign({ t: "map_pos" }, p));
       break;
@@ -3516,18 +3603,65 @@ async function getSeen(key) {
   }
 }
 
-const MAP_W = 10780; // map picture pixels x10 (1078 x 741)
-const MAP_H = 7410;
+const MAP_W = 25000; // map picture pixels x10 (lounge + stage room, 2500 x 1200)
+const MAP_H = 12000;
 function clampMap(v, max) {
   const n = Math.round(Number(v) || 0);
   return Math.max(0, Math.min(max, n));
 }
 function mapInfo(s) {
-  return { name: s.name, x: s.mapX || 0, y: s.mapY || 0, d: s.mapD || "down", m: s.mapM || 0, skin: s.mapSkin || "bf", sz: s.mapSize || 1 };
+  return { name: s.name, x: s.mapX || 0, y: s.mapY || 0, d: s.mapD || "down", m: s.mapM || 0, skin: s.mapSkin || "bf", sz: s.mapSize || 1, ts: s.mapTs || 0, pet: s.mapPet || "none" };
 }
+// arcade machines in the map (picture pixels: where the players stand)
+const ARCADES = { pico: { x: 109, y: 372 }, alien: { x: 255, y: 372 } };
+const arcadeWait = { pico: null, alien: null }; // sid waiting for someone
+const arcadeRoom = { pico: null, alien: null }; // match being played there
+let arcadeLast = "";
+function arcadeList() {
+  const out = [];
+  for (const id of Object.keys(ARCADES)) {
+    const room = arcadeRoom[id] ? rooms.get(arcadeRoom[id]) : null;
+    if (!room || room.over) arcadeRoom[id] = null;
+    const w = arcadeWait[id] ? sessions.get(arcadeWait[id]) : null;
+    if (!w || !w.inMap || w.room) arcadeWait[id] = null;
+    if (arcadeRoom[id]) {
+      const A = sessions.get(room.a);
+      const B = sessions.get(room.b);
+      out.push({ m: id, s: "play", a: A ? A.name : "?", b: B ? B.name : "?" });
+    } else if (arcadeWait[id]) out.push({ m: id, s: "wait", a: w.name });
+    else out.push({ m: id, s: "free" });
+  }
+  return out;
+}
+function arcadeBroadcast() {
+  const list = arcadeList();
+  const key = JSON.stringify(list);
+  if (key === arcadeLast) return;
+  arcadeLast = key;
+  for (const s of sessions.values()) if (s.inMap) send(s, { t: "map_arcade", list });
+}
+setInterval(() => {
+  try {
+    arcadeBroadcast();
+    // players see how many people are watching them
+    for (const room of rooms.values()) {
+      const n = room.spectators ? room.spectators.size : 0;
+      if (room.lastWatch === n) continue;
+      room.lastWatch = n;
+      for (const sid of [room.a, room.b]) {
+        const p = sessions.get(sid);
+        if (p) send(p, { t: "watchers", n });
+      }
+    }
+  } catch (e) {
+    console.log("arcade tick", e);
+  }
+}, 2000);
+
 function mapLeave(c) {
   if (!c.inMap) return;
   c.inMap = false;
+  for (const k of Object.keys(arcadeWait)) if (arcadeWait[k] === c.sid) arcadeWait[k] = null;
   for (const s of sessions.values()) if (s !== c && s.inMap) send(s, { t: "map_leave", name: c.name });
 }
 
@@ -3573,7 +3707,7 @@ async function onPoll(body) {
       const td = todayStats();
       if (n > td.peak) td.peak = n;
     }
-    send(c, { t: "welcome", mapv: MAP_VERSION, name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()), notes: await getNotes(c.name.toLowerCase()), frames: Object.assign(await getFrames(c.name.toLowerCase()), { rating: Math.round((await getStats(c.name)).rating) }), fm: await getFM(c.name.toLowerCase()) });
+    send(c, { t: "welcome", mapv: MAP_VERSION, name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()), notes: await getNotes(c.name.toLowerCase()), pets: await getPets(c.name.toLowerCase()), frames: Object.assign(await getFrames(c.name.toLowerCase()), { rating: Math.round((await getStats(c.name)).rating) }), fm: await getFM(c.name.toLowerCase()) });
     if (lastAnnounce && Date.now() - lastAnnounce.at < 10 * 60000) send(c, { t: "announce", msg: lastAnnounce.msg, id: lastAnnounce.id });
   }
 
