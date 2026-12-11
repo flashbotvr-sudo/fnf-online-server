@@ -305,7 +305,46 @@ async function saveLoads(key, d) {
 }
 
 // arrow skins (same idea as loading screens, "default" = the normal arrows, free)
-const SHOP_NOTES = { default: 0, mono: 100, pixel: 150, pixelgray: 150 };
+const SHOP_NOTES = {
+  default: 0, pixel: 150, asarrows: 100, pixelasarrows: 75, allpink: 100, pixelallpink: 75,
+  allred: 100, pixelallred: 75, circles: 100, pixelcircles: 75, blackwhite: 100, pixelblackwhite: 75,
+  purplegray: 100, pixelpurplegray: 75, redblue: 100, pixelredblue: 75, yellowgray: 100,
+  pixelyellowgray: 75, halloween: 100, pixelhalloween: 75, red: 100, pixelred: 75, orange: 100,
+  pixelorange: 75, yellow: 100, pixelyellow: 75, green: 100, pixelgreen: 75, aqua: 100,
+  pixelaqua: 75, blue: 100, pixelblue: 75, purple: 100, pixelpurple: 75, pink: 100, pixelpink: 75,
+  chromatic: 100, pixelchromatic: 75, dark: 100, pixeldark: 75, freezing: 100, pixelfreezing: 75,
+  melting: 100, pixelmelting: 75, hellbeats: 100, pixelhellbeats: 75, lowcontrast: 100,
+  pixellowcontrast: 75, shadows: 100, pixelshadows: 75, transparent: 100, pixeltransparent: 75,
+  pibgr: 100, pixelpibgr: 75, morecustom: 100, pixelmorecustom: 75, muro: 100, pixelmuro: 75,
+  goomba: 100, pixelgoomba: 75, yelloworange: 100, pixelyelloworange: 75, juney: 100, pixeljuney: 75,
+  prism: 100, sns: 100, pixelsns: 75, stepmania: 100, pixelstepmania: 75, wasd: 100, pixelwasd: 75,
+  bars: 100, cool: 100, pixelcool: 75, cursed: 100, dfjk: 100, dpad: 100, pixeldpad: 75,
+  eyeballs: 100, pixeleyeballs: 75, fishnet: 100, pixelfishnet: 75, flashrevo: 100, allgreen: 100,
+  inverted: 100, neo: 100, pastel: 100, scgmd4: 100, pixelscgmd4: 75, switch: 100, pixelswitch: 75,
+  windows: 100, pixelwindows: 75
+};
+// the gray arrows (mono, pixelgray) were removed from the shop: whoever bought them gets their tokens back once
+const REMOVED_NOTES = { mono: 100, pixelgray: 150 };
+async function refundRemovedNotes(key) {
+  let d = null;
+  if (!DB_URL || !DB_TOKEN) d = memoryNotes.get(key) || null;
+  else {
+    const v = await db(["GET", "notes:" + key]).catch(() => null);
+    try { d = v ? JSON.parse(v) : null; } catch { d = null; }
+  }
+  if (!d || !Array.isArray(d.owned)) return;
+  let back = 0;
+  const keep = [];
+  for (const id of d.owned) {
+    if (REMOVED_NOTES[id] !== undefined) back += REMOVED_NOTES[id];
+    else keep.push(id);
+  }
+  if (back === 0) return;
+  const eq = REMOVED_NOTES[d.eq] !== undefined ? "default" : d.eq;
+  await saveNotes(key, { ...d, owned: keep, eq }); // save first so it can never pay twice
+  await addTokens(key, back);
+  console.log(`${key} got ${back} tokens back for the removed gray arrows`);
+}
 const memoryNotes = new Map();
 async function getNotes(key) {
   let d = null;
@@ -365,7 +404,8 @@ async function refundMapSkins(key) {
 }
 
 // pets (follow u in the map). "none" = no pet, free
-const SHOP_PETS = { none: 0, dog: 50, brainslug: 50, bedcrab: 50 }; // pets cost FridayMoney (not funk tokens)
+const SHOP_PETS = { none: 0, dog: 50, brainslug: 50, bedcrab: 50, sunky: 75 }; // pets cost FridayMoney (not funk tokens)...
+const PETS_FOR_TOKENS = { sunky: true }; // ...except these, they cost funk tokens
 const memoryPets = new Map();
 async function getPets(key) {
   let d = null;
@@ -689,6 +729,98 @@ async function saveConfig() {
 }
 function simpleKey(t) {
   return String(t || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+// ---------- MOD BROWSER: every mod any player has. players send their mods list when they connect
+const MOD_SKIP = ["fnfonline", "vonline"];
+let modCat = null; // key -> {k, t, d, v, gb, by, n, icon, first, last}
+async function loadModCat() {
+  if (modCat) return modCat;
+  const all = await getAllKV("modcat");
+  modCat = new Map();
+  for (const k in all) if (all[k] && all[k].k) modCat.set(k, all[k]);
+  return modCat;
+}
+function cleanModStr(x, n) {
+  return filterText(String(x == null ? "" : x).replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001f]/g, "").trim().slice(0, n));
+}
+async function onModsMine(c, msg) {
+  if (c.modsSent || !Array.isArray(msg.list)) return;
+  c.modsSent = true; // once per connection
+  const cat = await loadModCat();
+  const user = c.name.toLowerCase();
+  const before = (await getKV("usermods", user)) || [];
+  const now = [];
+  const need = [];
+  for (const m of msg.list.slice(0, 200)) {
+    if (!m || typeof m !== "object") continue;
+    const t = cleanModStr(m.t, 60);
+    const k = simpleKey(t);
+    if (k.length < 2 || MOD_SKIP.some((x) => k.includes(x)) || now.includes(k)) continue;
+    now.push(k);
+    let e = cat.get(k);
+    const fresh = !e;
+    if (!e) e = { k, t, d: "", v: "", gb: null, by: "", n: 0, icon: false, first: Date.now() };
+    let changed = fresh;
+    const d = cleanModStr(m.d, 400);
+    if (d && !e.d) { e.d = d; changed = true; }
+    const v = cleanModStr(m.v, 20);
+    if (v && v !== e.v) { e.v = v; changed = true; }
+    const by = cleanModStr(m.by, 80);
+    if (by && !e.by) { e.by = by; changed = true; }
+    const gb = parseInt(m.gb, 10);
+    if (!e.gb && Number.isFinite(gb) && gb > 0 && gb < 1e9) { e.gb = gb; changed = true; }
+    if (!before.includes(k)) { e.n = (e.n || 0) + 1; changed = true; }
+    if (changed) {
+      e.last = Date.now();
+      cat.set(k, e);
+      await setKV("modcat", k, e).catch(() => {});
+    }
+    if (!e.icon && m.icon === true) need.push(k);
+  }
+  // mods they dont have anymore: one less player
+  for (const k of before) {
+    if (now.includes(k)) continue;
+    const e = cat.get(k);
+    if (e && e.n > 0) {
+      e.n--;
+      await setKV("modcat", k, e).catch(() => {});
+    }
+  }
+  if (now.join(",") !== before.join(",")) await setKV("usermods", user, now).catch(() => {});
+  c.iconAsk = need.slice(0, 15);
+  if (c.iconAsk.length) send(c, { t: "mods_need_icon", keys: c.iconAsk });
+}
+async function onModIcon(c, msg) {
+  const k = String(msg.k || "");
+  const data = String(msg.data || "");
+  if (!Array.isArray(c.iconAsk) || !c.iconAsk.includes(k)) return;
+  c.iconAsk = c.iconAsk.filter((x) => x !== k);
+  // a png or jpeg, max ~90KB
+  if (data.length > 125000 || !/^[A-Za-z0-9+/=]+$/.test(data) || !(data.startsWith("iVBORw0KGgo") || data.startsWith("/9j/"))) return;
+  const cat = await loadModCat();
+  const e = cat.get(k);
+  if (!e || e.icon) return;
+  await setKV("modicon", k, data).catch(() => {});
+  e.icon = true;
+  await setKV("modcat", k, e).catch(() => {});
+}
+async function onModsBrowse(c, msg) {
+  const cat = await loadModCat();
+  const q = simpleKey(String(msg.q || "").slice(0, 40));
+  const blocked = serverConfig.blockedMods || [];
+  const out = [];
+  for (const e of cat.values()) {
+    if (!e || e.n <= 0 || blocked.includes(e.k)) continue;
+    if (q && !e.k.includes(q) && !simpleKey(e.by).includes(q)) continue;
+    out.push(e);
+  }
+  out.sort((a, b) => (b.n || 0) - (a.n || 0) || String(a.t).localeCompare(String(b.t)));
+  send(c, {
+    t: "mods_list",
+    q: String(msg.q || "").slice(0, 40),
+    items: out.slice(0, 300).map((e) => ({ k: e.k, t: e.t, d: e.d, v: e.v, gb: e.gb, by: e.by, n: e.n, icon: !!e.icon })),
+  });
 }
 
 // reports from players
@@ -2848,7 +2980,7 @@ async function handle(c, msg) {
           send(c, { t: reply, owned: ch.owned, eq: ch.eq });
           return send(c, { t: "shop_msg", msg: "u already have that one" });
         }
-        const useFM = kind === "pet";
+        const useFM = kind === "pet" && !PETS_FOR_TOKENS[id];
         const have = useFM ? await getFM(key) : await getTokens(key);
         if (have < price) return send(c, { t: "shop_msg", msg: "u need " + (price - have) + (useFM ? " more FridayMoney" : " more funk tokens") });
         if (useFM) await addFM(key, -price);
@@ -2865,6 +2997,12 @@ async function handle(c, msg) {
     }
     case "fm_shop":
       return send(c, await fmShopState(c.name.toLowerCase()));
+    case "mods_mine":
+      return onModsMine(c, msg);
+    case "mod_icon":
+      return onModIcon(c, msg);
+    case "mods_browse":
+      return onModsBrowse(c, msg);
     case "fm_buy": {
       const key = c.name.toLowerCase();
       const id = String(msg.id || "");
@@ -3772,6 +3910,7 @@ async function onPoll(body) {
       if (n > td.peak) td.peak = n;
     }
     try { await refundMapSkins(c.name.toLowerCase()); } catch (e) {}
+    try { await refundRemovedNotes(c.name.toLowerCase()); } catch (e) {}
     send(c, { t: "welcome", mapv: MAP_VERSION, modv: MOD_VERSION, name: c.name, online: sessions.size, owner: canAdmin(c), root: canAdmin(c) && isRootOwner(c.name), maintenance: !!serverConfig.maintenance, tokens: await getTokens(c.name.toLowerCase()), chars: await getChars(c.name.toLowerCase()), loads: await getLoads(c.name.toLowerCase()), emotes: await getEmotes(c.name.toLowerCase()), notes: await getNotes(c.name.toLowerCase()), pets: await getPets(c.name.toLowerCase()), mapskins: await getMapSkins(c.name.toLowerCase()), frames: Object.assign(await getFrames(c.name.toLowerCase()), { rating: Math.round((await getStats(c.name)).rating) }), fm: await getFM(c.name.toLowerCase()) });
     if (lastAnnounce && Date.now() - lastAnnounce.at < 10 * 60000) send(c, { t: "announce", msg: lastAnnounce.msg, id: lastAnnounce.id });
   }
@@ -3859,6 +3998,17 @@ const server = http.createServer((req, res) => {
     // the FNF Online picture discord shows while someone plays online
     res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=86400" });
     res.end(DISCORD_ICON);
+    return;
+  }
+  if (req.method === "GET" && req.url.startsWith("/modicon")) {
+    // a mods picture for the mod browser
+    const k = simpleKey(new URL(req.url, "http://x").searchParams.get("k") || "");
+    (k ? getKV("modicon", k) : Promise.resolve(null))
+      .catch(() => null)
+      .then((data) => {
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" });
+        res.end(JSON.stringify(data ? { ok: true, data } : { ok: false }));
+      });
     return;
   }
   if (req.method === "GET" && req.url.startsWith("/pfp")) {
